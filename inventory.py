@@ -94,7 +94,7 @@ def holdings():
             SELECT item,MAX(label) AS label, SUM(remaining) AS quantity,
                    SUM(CASE WHEN unit_cost_cents IS NOT NULL THEN remaining ELSE 0 END) AS quantity_costed,
                    SUM(remaining*unit_cost_cents) AS known_cost_cents,
-                   GROUP_CONCAT(DISTINCT platform) AS platforms
+                   GROUP_CONCAT(DISTINCT platform) AS platforms, MAX(purchased_at) AS last_purchase_at
             FROM inventory_lots WHERE remaining>0
             GROUP BY item ORDER BY label, item
         """)]

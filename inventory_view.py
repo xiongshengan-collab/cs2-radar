@@ -6,14 +6,15 @@ from zoneinfo import ZoneInfo
 import streamlit as st
 
 from inventory import held_quantity, holdings, record_exit, record_purchase
-from market_scan import inspect_item, latest_result, population_info, position_results, save_position_review
-from market_signals import ACTION_QUOTE_AGE, SIGNALS, with_volume_score
+from market_scan import (
+    current_sell_signals, inspect_item, latest_result, population_info, position_results, save_position_review,
+)
+from market_signals import ACTION_QUOTE_AGE, with_volume_score
 from market_volume_view import show_volume
 from names_zh import is_stattrak, zh
 from public_inventory import InventoryError
 from steam_mcp import MCPError
-from steam_watch import configure_profile, steam_inventory_is_current, steam_snapshot, sync_steam
-from trade_plan import trade_plan
+from steam_watch import configure_profile, merge_positions, steam_inventory_is_current, steam_snapshot, sync_steam
 from trade_plan_view import position_average, show_trade_plan
 
 
@@ -29,11 +30,11 @@ def purchase_form(item, label, platform, namespace):
             if submit:
                 try:
                     held = record_purchase(item, label, platform, quantity, cost.strip() or None)
-                    st.success(f'已记录买入 {quantity} 件，当前库存 {held} 件。')
+                    st.success(f'已登记买入 {quantity} 件。已登记持有 {held} 件，已加入出手重点跟踪。')
                     return True
                 except ValueError as exc:
                     st.error(str(exc))
-            st.caption(f'当前库存 {held} 件 · 按此 Steam 市场名记录')
+            st.caption(f'已登记持有 {held} 件 · 按当前外观跟踪')
     except sqlite3.Error:
         st.error('库存数据库暂时无法写入，件数未保存。')
     return False
@@ -84,19 +85,6 @@ def _current_review(result, now):
     return quote_at is not None and -300 <= now - quote_at <= ACTION_QUOTE_AGE
 
 
-def _sell_signals(results, now):
-    signals = {}
-    for (item, platform), result in results.items():
-        if result['signal'] != 'sell' or not _current_review(result, now):
-            continue
-        plan = trade_plan(result, now)
-        if plan['steps']:
-            prior = signals.get(item)
-            if prior is None or (result['sell'], result['quote_at']) > (prior[1]['sell'], prior[1]['quote_at']):
-                signals[item] = (platform, result)
-    return signals
-
-
 def _position_status(item, signals, current_quotes, platforms, *, inventory_current=True):
     if is_stattrak(item):
         return '暗金已跳过'
@@ -112,14 +100,15 @@ def _show_sell_signals(positions, signals, platforms):
     if not positions:
         return
     rows = []
-    for item, (platform, result) in sorted(signals.items(), key=lambda pair: -pair[1][1]['sell']):
-        if item not in positions:
-            continue
-        label, quantity = positions[item]
+    for item in sorted(signals, key=lambda name: (not positions[name]['registered_quantity'], -signals[name][1]['sell'])):
+        platform, result = signals[item]
+        position = positions[item]
         quoted = datetime.fromtimestamp(result['quote_at'], ZoneInfo('Asia/Shanghai')).strftime('%H:%M')
         net = result['metrics'].get('net_bid')
         rows.append({
-            '持仓饰品': label, '持有件数': quantity, '出手分': result['sell'], '报价平台': platforms[platform],
+            '持仓饰品': position['label'], '持有件数': position['quantity'],
+            '跟踪来源': '登记买入 · 重点' if position['registered_quantity'] else 'Steam 库存',
+            '出手分': result['sell'], '报价平台': platforms[platform],
             '预计到手 / 件': f'¥{net:,.2f}' if net is not None else '待复核', '报价时间（北京）': quoted,
         })
     if rows:
@@ -129,7 +118,7 @@ def _show_sell_signals(positions, signals, platforms):
         st.info('目前没有已确认的持仓出手信号。')
 
 
-def _steam_holdings(key, platforms, snapshot, signals, current_quotes, inventory_current):
+def _steam_holdings(key, platforms, snapshot, verified, signals, current_quotes, inventory_current):
     st.link_button('在 Steam 官方查看我的库存', 'https://steamcommunity.com/my/inventory/')
     with st.expander('关联 Steam 库存', expanded=snapshot is None):
         st.caption('填写登录 Steam 后的个人资料链接或 SteamID64。自动核对需要 Steam 库存对公众可见。')
@@ -182,8 +171,7 @@ def _steam_holdings(key, platforms, snapshot, signals, current_quotes, inventory
         signal_platform = signals.get(exact, (choices[0],))[0]
         platform = st.selectbox('Steam 持仓的报价平台', list(platforms), format_func=platforms.get,
                                 index=choices.index(signal_platform), key=f'steam_owned_platform_{exact}')
-        _position_quote(key, exact, platform, {'quantity': snapshot['counts'][exact], 'quantity_costed': 0},
-                        namespace='steam_owned')
+        _position_quote(key, exact, platform, verified.get(exact), namespace='steam_owned')
 
 
 @st.fragment(run_every=15)
@@ -192,23 +180,21 @@ def show_inventory(key, platforms):
     try:
         positions = holdings()
         snapshot = steam_snapshot()
-        steam_counts = snapshot['counts'] if snapshot else {}
         now = time.time()
         inventory_current = steam_inventory_is_current(snapshot, now)
-        results = position_results(set(steam_counts) | {row['item'] for row in positions})
+        verified = merge_positions(positions, snapshot, now)
+        results = position_results(verified)
         results = {pair: result for pair, result in results.items() if pair[1] in platforms}
-        signals = _sell_signals(results, now)
+        signals = current_sell_signals(results, now)
         current_quotes = {item for (item, _), result in results.items() if _current_review(result, now)}
-        verified = {row['item']: (row['label'], row['quantity']) for row in positions}
-        if inventory_current:
-            verified.update((item, (zh(item), quantity)) for item, quantity in steam_counts.items())
         _show_sell_signals(verified, signals, platforms)
-        _steam_holdings(key, platforms, snapshot, signals, current_quotes, inventory_current)
+        _steam_holdings(key, platforms, snapshot, verified, signals, current_quotes, inventory_current)
         st.markdown('#### 手动登记')
         if not positions:
             st.info('从「买入候选」或单品查询的详情登记实际买入件数，库存会显示在这里。')
             return
         st.metric('持有总件数', sum(row['quantity'] for row in positions))
+        st.caption('登记买入且仍持有的外观会优先复核。')
         averages = {row['item']: position_average(row) for row in positions}
         st.dataframe([{
             '持仓饰品': row['label'], '出手状态': _position_status(row['item'], signals, current_quotes, platforms),
@@ -226,7 +212,7 @@ def show_inventory(key, platforms):
         signal_platform = signals.get(item, (choices[0],))[0]
         platform = st.selectbox('查询出手的平台', choices, format_func=platforms.get,
                                 index=choices.index(signal_platform), key=f'inventory_platform_{item}')
-        _position_quote(key, item, platform, row)
+        _position_quote(key, item, platform, verified.get(item))
         if purchase_form(item, row['label'], platform, 'inventory'):
             st.rerun()
         with st.expander('登记已出手的件数'):

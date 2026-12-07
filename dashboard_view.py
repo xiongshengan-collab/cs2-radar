@@ -12,11 +12,12 @@ import streamlit as st
 from PIL import Image
 
 from market_alerts import latest_alerts, latest_exit_alerts, push_key, send_wechat
-from market_scan import population_info
+from market_scan import position_results, population_info
 from market_signals import ACTION_QUOTE_AGE
 from names_zh import zh
 from public_inventory import InventoryError, read_inventory
-from trade_plan import BUY_STRONG
+from steam_watch import monitored_positions
+from trade_plan import BUY_STRONG, trade_plan
 
 STYLE = """
 <style>
@@ -219,18 +220,40 @@ def show_alerts(platforms):
 def _show_exit_alerts(platforms):
     try:
         rows = latest_exit_alerts()
+        now = time.time()
+        positions = monitored_positions(now) if rows else {}
+        reviews = position_results({row['item'] for row in rows if row['item'] in positions})
     except sqlite3.Error:
         st.error('暂时无法读取持仓出手提醒。')
         return
     if not rows:
         st.info('暂无持仓出手提醒。关联 Steam 库存或登记持仓后，后台会单独复核你持有的外观。')
         return
+    history = st.toggle('显示历史出手提醒', value=False)
+    active = []
     for row in rows:
+        result = reviews.get((row['item'], row['platform']))
+        current = bool(result and result['signal'] == 'sell'
+                       and -300 <= now - row['quote_at'] <= ACTION_QUOTE_AGE
+                       and trade_plan(result, now)['steps'])
+        if history or current:
+            active.append((row, current))
+    if not active:
+        st.info('当前没有有效的持仓出手提醒。')
+        return
+    active.sort(key=lambda entry: (
+        not entry[1], not positions.get(entry[0]['item'], {}).get('registered_quantity'), -entry[0]['id'],
+    ))
+    for row, current in active:
         with st.container(border=True):
             st.write(f'**{row["label"]} · 出手 {row["score"]:.1f} 分**')
             st.caption(f'{platforms.get(row["platform"], row["platform"])} · {_time(row["created_at"])} · 当时核实持有 {row["quantity"]} 件')
-            if time.time() - row['quote_at'] <= ACTION_QUOTE_AGE:
+            if current:
+                if positions[row['item']]['registered_quantity']:
+                    st.caption('登记买入 · 重点跟踪')
                 st.write(f'触发时参考求购 ¥{row["price"]}，扣费后约 ¥{row["net"]} / 件。')
+            else:
+                st.caption('历史触发记录')
             if row['state'] == 'sent':
                 st.caption('Server酱已接收推送')
             with st.expander('核对触发依据'):

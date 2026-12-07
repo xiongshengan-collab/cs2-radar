@@ -10,8 +10,7 @@ from unittest.mock import patch
 from streamlit.testing.v1 import AppTest
 
 from inventory import record_purchase
-from inventory_view import _sell_signals
-from market_scan import _connect, _new_round, position_results, save_position_review
+from market_scan import _connect, _new_round, current_sell_signals, position_results, save_position_review
 from market_signals import ACTION_QUOTE_AGE
 from steam_watch import configure_profile, sync_steam
 from test_trade_workflow import ITEM, candidate
@@ -40,9 +39,9 @@ class InventorySignalTests(unittest.TestCase):
                 (run, ITEM, bulk['label'], 'sell', bulk['quote_at'], bulk['buy'], bulk['sell'], bulk['coverage'], 0,
                  json.dumps(bulk)),
             )
-        self.assertIn(ITEM, _sell_signals(position_results([ITEM]), self.now))
+        self.assertIn(ITEM, current_sell_signals(position_results([ITEM]), self.now))
         save_position_review('YOUPIN', ITEM, .025, self.result('wait', age=10))
-        self.assertEqual(_sell_signals(position_results([ITEM]), self.now), {})
+        self.assertEqual(current_sell_signals(position_results([ITEM]), self.now), {})
         save_position_review('YOUPIN', ITEM, .025, self.result(age=11))
         self.assertEqual(position_results([ITEM])[(ITEM, 'YOUPIN')]['signal'], 'wait')
 

@@ -186,7 +186,7 @@ def notify_exit(row, now, *, api=None):
     position = monitored_positions(now).get(row['item'])
     if position is None:
         return False
-    label, quantity = position
+    label, quantity = position['label'], position['quantity']
     plan = trade_plan(row, now, holding=quantity)
     if not plan['steps']:
         return False
@@ -218,9 +218,11 @@ def notify_exit(row, now, *, api=None):
             )
     if send:
         title = f'CS2 持仓出手提醒 {row["sell"]:.1f} 分'
+        source = '已登记买入，重点跟踪。' if position['registered_quantity'] else '来自已核对的 Steam 库存。'
         message = (f'{label} · {row["item"]}\n\n平台 {row["platform"]}，核对持有 {quantity} 件。'
+                   f'{source}'
                    f'参考求购 ¥{plan["price"]}，扣费后约 ¥{metric["net_bid"]:.2f} / 件。'
-                   f'请先核对 Steam 可交易件数，再在「我的库存」查看分批计划。\n\n{reason}')
+                   f'请先核对当前可交付的件数，再在「我的库存」查看分批计划。\n\n{reason}')
         state = send_wechat(title, message, key=key, api=api)
         with closing(_db()) as connection, connection:
             connection.execute('UPDATE market_exit_alerts SET state=? WHERE id=?', (state, alert_id))

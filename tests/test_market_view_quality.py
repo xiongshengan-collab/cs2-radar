@@ -7,6 +7,7 @@ from streamlit.testing.v1 import AppTest
 
 from market_signals import ACTION_QUOTE_AGE
 from market_view import _active_candidates, _inspection_matches
+from test_trade_workflow import ITEM, candidate
 
 
 class MarketViewTests(unittest.TestCase):
@@ -58,7 +59,7 @@ class MarketViewTests(unittest.TestCase):
         rows = {'buy': [], 'sell': [], 'watch': [row], 'all': [row]}
         with (patch('market_view.progress', return_value=run),
               patch('market_view.standings', side_effect=lambda run_id, signal, **kwargs: rows[signal]),
-              patch('market_view._collect_details'), patch('market_view.holdings', return_value=[]),
+              patch('market_view._collect_details'), patch('market_view.monitored_positions', return_value={}),
               patch('market_view.show_volume', return_value=None), patch('market_view.purchase_form')):
             app.run()
             self.assertFalse(app.exception)
@@ -67,3 +68,39 @@ class MarketViewTests(unittest.TestCase):
             next(button for button in app.button if button.label == '查看综合判断').click().run()
             self.assertFalse(app.exception)
             self.assertTrue(any('综合判断 · 折价观察' in block.value for block in app.markdown))
+
+    def test_sell_board_uses_exact_owned_reviews_and_prioritizes_registered_buys(self):
+        now = int(time.time())
+        steam = 'USP-S | Steam Only (Minimal Wear)'
+        run = {'id': 1, 'platform': 'YOUPIN', 'state': 'running', 'fee': .025, 'note': '',
+               'last_quote': now, 'fresh': 3, 'reviews': 0}
+        positions = {
+            ITEM: {'label': '登记买入饰品', 'quantity': 2, 'quantity_costed': 0, 'registered_quantity': 2},
+            steam: {'label': 'Steam 库存饰品', 'quantity': 3, 'quantity_costed': 0, 'registered_quantity': 0},
+        }
+        results = {
+            (ITEM, 'YOUPIN'): dict(candidate('sell', 55), quote_at=now, population=None),
+            (steam, 'YOUPIN'): dict(candidate('sell', 77), quote_at=now),
+        }
+        app = AppTest.from_string(
+            "from market_view import show_market_scan\n"
+            "show_market_scan('test', {'YOUPIN': '悠悠有品'})"
+        )
+        with (patch('market_view.progress', return_value=run), patch('market_view._collect_details'),
+              patch('market_view.monitored_positions', return_value=positions),
+              patch('market_view.position_results', return_value=results) as reviews,
+              patch('market_view.standings', return_value=[]) as market,
+              patch('market_view._reason_card') as detail):
+            app.run()
+            app.radio(key='market_board').set_value('出手候选').run()
+            self.assertFalse(app.exception)
+            buttons = [button for button in app.button if button.label == '查看综合判断']
+            self.assertEqual(len(buttons), 2)
+            self.assertTrue(buttons[0].key.endswith(ITEM))
+            self.assertTrue(buttons[1].key.endswith(steam))
+            buttons[0].click().run()
+            self.assertFalse(app.exception)
+            self.assertIsNone(detail.call_args.args[0]['population'])
+            self.assertEqual(detail.call_args.args[3], positions[ITEM])
+            reviews.assert_called_with(positions)
+            self.assertNotIn('sell', {call.args[1] for call in market.call_args_list})

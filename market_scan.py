@@ -344,6 +344,17 @@ def latest_result(platform, item):
     return position_results([item]).get((item, platform))
 
 
+def current_sell_signals(results, now):
+    signals = {}
+    for (item, platform), result in results.items():
+        if result['signal'] != 'sell' or not trade_plan(result, now)['steps']:
+            continue
+        prior = signals.get(item)
+        if prior is None or (result['sell'], result['quote_at']) > (prior[1]['sell'], prior[1]['quote_at']):
+            signals[item] = (platform, result)
+    return signals
+
+
 def population_info(item):
     with closing(_connect()) as connection:
         row = connection.execute(
@@ -1022,10 +1033,9 @@ def _confirm_notification_quote(key, alert):
 def _check_holding(key, platform, fee):
     try:
         sync_steam()
-        position = next_position(platform, time.time())
-        if position is None:
+        item = next_position(platform, time.time())
+        if item is None:
             return
-        item, _, _ = position
         row = inspect_item(key, item, platform, fee)
         save_position_review(platform, item, fee, row)
         notify_exit(dict(row, item=item, platform=platform, fee=fee), time.time())

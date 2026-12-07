@@ -17,8 +17,8 @@ def show_trade_plan(row, position, namespace, *, judgment=None):
     now = time.time()
     held = position['quantity'] if position else 0
     average = position_average(position)
-    plan = trade_plan(row, now, holding=held, average_cost=average)
-    title = plan['title'] if plan else judgment or SIGNALS[row['signal']]
+    plan = trade_plan(row, now, holding=held, average_cost=average) if row['signal'] != 'sell' or held else None
+    title = (plan['title'] if plan else judgment or ('市场偏弱' if row['signal'] == 'sell' else SIGNALS[row['signal']]))
     score = ' · '.join(f'{label} {row[key]:.1f} 分' for key, label in (('buy', '买入'), ('sell', '出手'))
                        if row.get(key) is not None)
     coverage = row.get('coverage')
