@@ -15,9 +15,10 @@ async def _run(key, name=None, args=None):
                     tools.extend(page.tools);cursor=page.nextCursor
                     if not cursor: break
                 schemas={t.name:t.inputSchema for t in tools}
-                if set(schemas)!=EXPECTED or len(tools)!=5: raise MCPError('工具列表不符合预期：'+', '.join(schemas))
+                if not EXPECTED.issubset(schemas): raise MCPError('缺少必要工具：'+', '.join(sorted(EXPECTED-set(schemas))))
+                if len(schemas)!=len(tools): raise MCPError('服务端返回重复工具名称')
                 if name is None:return schemas
-                if name not in schemas:raise MCPError('未知工具')
+                if name not in schemas or name not in EXPECTED | {'search_items'}:raise MCPError('未知或未授权工具')
                 schema=schemas[name];props=schema.get('properties',{});args=args or {}
                 # Do not guess required arguments or enum values.
                 if any(k not in props for k in args) or any(k not in args for k in schema.get('required',[])):
