@@ -7,7 +7,7 @@ from radar_core import MAX_EFFECTIVE_SPREAD, flow_changes, indicators
 
 REFERENCE_PLATFORMS = ('BUFF', 'YOUPIN', 'C5')
 SIGNALS = {
-    'buy': '确认买入', 'sell': '出手观察', 'risk': '异常复核',
+    'buy': '确认买入', 'sell': '出手观察', 'risk': '报价复核', 'volatile': '价格异动',
     'liquidity': '流动性不足', 'incomplete': '求购数据不足',
     'wait': '继续观察', 'review': '待日周线复核', 'unpriced': '报价不足',
 }
@@ -83,8 +83,19 @@ def _supply_events(changes, supply, demand, flags):
     return events
 
 
+def _review_status(flags, kinds):
+    if kinds == {'price_move'}:
+        return 'volatile', flags[0] + ' 观察下轮报价及日周线。'
+    return 'risk', '先复核报价与挂单条件。' + flags[0]
+
+
+def _volatile_book(supply, net_gap):
+    return (supply or 0) >= MIN_STOCK and net_gap is not None and net_gap < 15
+
+
 def assess(frame, platform, history_frame, fee):
     flags, liquidity, notes, rules = [], [], [], []
+    review_types = set()
 
     def check(name, side, evidence, strength=0., threshold=0., full=1.):
         weight = WEIGHTS[name]
@@ -99,6 +110,7 @@ def assess(frame, platform, history_frame, fee):
     raw = {
         'raw_supply': int(current.sellCount) if current is not None and pd.notna(current.sellCount) else None,
         'raw_demand': int(current.biddingCount) if current is not None and pd.notna(current.biddingCount) else None,
+        'raw_bid': float(current.biddingPrice) if current is not None and pd.notna(current.biddingPrice) else None,
         'source_time': int(current.updateTime) if current is not None and pd.notna(current.updateTime) else None,
     }
     if current is None or not current.valid or current.sellCount == 0:
@@ -131,6 +143,7 @@ def assess(frame, platform, history_frame, fee):
         has_reported_bid = pd.notna(reported_bid) and (raw['raw_demand'] or 0) > 0
         if has_reported_bid and reported_bid > ask:
             flags.append(f'求购价 {reported_bid:,.2f} 高于在售价 {ask:,.2f}，需要核对挂单条件。')
+            review_types.add('bid_cross')
         elif has_reported_bid and 0 < reported_bid < .5 * ask:
             liquidity.append(f'接口求购价 {reported_bid:,.2f} 低于在售价一半，退出成本较高。')
         else:
@@ -152,8 +165,9 @@ def assess(frame, platform, history_frame, fee):
         deviation = (ask / ref - 1) * 100
         modeled_edge = (ref * (1 - fee) / ask - 1) * 100
         buy_ceiling = min(.96 * ref, ref * (1 - fee) / 1.02)
-        if abs(deviation) >= 20:
+        if abs(round(deviation, 8)) >= 20:
             flags.append(f'在售价较同款参考中位价偏离 {deviation:+.1f}%，需要复核挂单。')
+            review_types.add('reference_gap')
             side = 'neutral'
         elif ask <= buy_ceiling:
             side = 'buy'
@@ -197,8 +211,9 @@ def assess(frame, platform, history_frame, fee):
         if pct is None:
             unavailable(rule, '缺少该平台对应时间窗口的历史快照。')
         else:
-            if abs(pct) >= extreme:
+            if abs(round(pct, 8)) >= extreme:
                 flags.append(f'在售价约 {change["elapsed_hours"]:.1f} 小时内变化 {pct:+.1f}%，波动过大。')
+                review_types.add('price_move')
             if '价格与在售量同向变化' in change['alerts']:
                 notes.append(f'约 {change["elapsed_hours"]:.1f} 小时内价格和在售量同向变化，留意后续供需。')
             side = 'buy' if pct >= threshold else 'sell' if pct <= -threshold else 'neutral'
@@ -245,8 +260,7 @@ def assess(frame, platform, history_frame, fee):
                  and ask <= buy_ceiling and net_gap is not None and net_gap <= 10)
     candidate = None
     if flags:
-        signal = 'risk'
-        reason = '先复核报价与挂单条件。' + flags[0]
+        signal, reason = _review_status(flags, review_types)
     elif liquidity:
         signal = 'liquidity'
         reason = liquidity[0]
@@ -282,7 +296,8 @@ def assess(frame, platform, history_frame, fee):
         for change in flow.values()
     )
     review_supply = any(event['kind'] != 'unverified' for event in supply_events)
-    needs_review = bool(candidate is not None or review_supply or (
+    review_volatile = signal == 'volatile' and _volatile_book(supply, net_gap)
+    needs_review = bool(candidate is not None or review_supply or review_volatile or (
         supply >= MIN_STOCK and demand is not None and not flags and not liquidity
         and (meaningful_flow or max(buy, sell) >= 12)
     ))
@@ -290,6 +305,7 @@ def assess(frame, platform, history_frame, fee):
         'signal': signal, 'buy': buy if coverage else None, 'sell': sell if coverage else None,
         'coverage': coverage, 'quote_at': int(current.updateTime),
         'reason': reason, 'flags': flags, 'notes': liquidity + notes, 'rules': rules, 'candidate': candidate,
+        'review_types': sorted(review_types),
         'flow': flow, 'needs_review': needs_review, 'buy_setup': bool(buy_setup),
         'supply_events': supply_events,
         'metrics': {
@@ -633,22 +649,37 @@ def confirm(result, technical, *, now=None):
 
 
 def reclassify_risk(result):
-    """Keep old observations while moving ordinary liquidity constraints into their own view."""
-    if result['signal'] != 'risk' or 'notes' in result:
+    """Reclassify saved observations with their original evidence."""
+    if result['signal'] != 'risk' or 'review_types' in result:
         return False
     risk, liquidity, incomplete, notes = [], [], [], []
+    review_types = set()
     for flag in result['flags']:
-        if flag.startswith(('仅 ', '买卖价差')):
+        if 'notes' not in result and flag.startswith(('仅 ', '买卖价差')):
             liquidity.append(flag)
-        elif flag.startswith('求购价格或数量异常'):
+        elif 'notes' not in result and flag.startswith('求购价格或数量异常'):
             incomplete.append(flag)
-        elif flag.startswith('其他有效平台报价差距') or '价格和在售量同向变化' in flag:
+        elif 'notes' not in result and (flag.startswith('其他有效平台报价差距') or '价格和在售量同向变化' in flag):
             notes.append(flag)
         else:
             risk.append(flag)
-    result.update(flags=risk, notes=liquidity + incomplete + notes)
+            if flag.startswith('在售价约') and '波动过大' in flag:
+                review_types.add('price_move')
+            elif flag.startswith('在售价较同款参考'):
+                review_types.add('reference_gap')
+            elif flag.startswith('求购价 ') and '高于在售价' in flag:
+                review_types.add('bid_cross')
+            else:
+                review_types.add('other')
+    result.update(flags=risk, notes=result.get('notes', []) + liquidity + incomplete + notes,
+                  review_types=sorted(review_types))
     if risk:
-        result.update(reason='先复核报价与挂单条件。' + risk[0])
+        signal, reason = _review_status(risk, review_types)
+        result.update(signal=signal, reason=reason)
+        if signal == 'volatile':
+            metric = result.get('metrics', {})
+            result['needs_review'] = bool(not result.get('technical') and
+                                          _volatile_book(metric.get('supply'), metric.get('net_gap')))
     elif liquidity:
         result.update(signal='liquidity', reason=liquidity[0])
     elif incomplete:

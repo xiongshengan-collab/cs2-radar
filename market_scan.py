@@ -160,7 +160,7 @@ def progress(platform):
         return status
 
 
-def standings(run_id, signal, include_old=False, term='', min_buy=EARLY_BUY_MIN):
+def standings(run_id, signal, include_old=False, term='', min_buy=EARLY_BUY_MIN, *, review_type=None):
     now = time.time()
     filters = [
         'l.platform=(SELECT platform FROM market_runs WHERE id=?)',
@@ -180,6 +180,9 @@ def standings(run_id, signal, include_old=False, term='', min_buy=EARLY_BUY_MIN)
     elif signal != 'all':
         filters.append('m.signal=?')
         params.append(signal)
+    if review_type is not None:
+        filters.append("EXISTS (SELECT 1 FROM json_each(m.detail,'$.review_types') WHERE value=?)")
+        params.append(review_type)
     if not include_old and signal != 'unpriced':
         filters.append('m.quote_at>=?')
         max_age = ACTION_QUOTE_AGE if signal in ('buy', 'sell', 'watch') else QUOTE_MAX_AGE
@@ -189,6 +192,8 @@ def standings(run_id, signal, include_old=False, term='', min_buy=EARLY_BUY_MIN)
         params.extend([term.strip(), term.strip()])
     order = {
         'buy': 'buy DESC', 'sell': 'sell DESC', 'risk': 'risks DESC',
+        'volatile': "MAX(ABS(COALESCE(json_extract(m.detail,'$.flow.24.price_pct'),0)), "
+                    "ABS(COALESCE(json_extract(m.detail,'$.flow.1.price_pct'),0))) DESC",
         'watch': "m.signal='wait' DESC, json_extract(m.detail, '$.metrics.modeled_edge') DESC",
     }.get(signal, 'risks DESC, MAX(COALESCE(buy,0), COALESCE(sell,0)) DESC')
     limit = '' if signal in ('buy', 'watch', 'wait') else 'LIMIT 100'
@@ -808,7 +813,8 @@ def _pending_reviews(run_id, limit):
                ORDER BY m.quote_at>=? DESC,
                         EXISTS (SELECT 1 FROM json_each(m.detail, '$.supply_events') j
                                 WHERE json_extract(j.value, '$.kind') IN ('support','pressure')) DESC,
-                        m.signal='review' DESC, COALESCE(json_array_length(m.detail, '$.supply_events'), 0) DESC,
+                        m.signal='review' DESC, m.signal='volatile' DESC,
+                        COALESCE(json_array_length(m.detail, '$.supply_events'), 0) DESC,
                         m.quote_at, m.item LIMIT ?""", (run_id, time.time() - ACTION_QUOTE_AGE, limit),
         ).fetchall()
 
@@ -860,7 +866,6 @@ def _retry_batch(run_id, owner, message, delay):
 
 
 def _watch(key, run_id, owner):
-    update_risk_labels()
     while True:
         _run(key, run_id, owner)
         with closing(_connect()) as connection, connection:
@@ -876,14 +881,15 @@ def _watch(key, run_id, owner):
             run_id = _new_round(connection, finished['platform'], finished['fee'], owner, time.time())
 
 
-def update_risk_labels():
+def update_risk_labels(run_id=None):
     before, after = 0, 0
     with closing(_connect()) as connection, connection:
         connection.execute('BEGIN IMMEDIATE')
         rows = connection.execute(
             f"""SELECT m.run_id,m.item,m.detail FROM market_latest l
                JOIN market_items m ON m.run_id=l.run_id AND m.item=l.item
-               WHERE m.signal='risk' AND {non_stattrak_sql('m.item')}""",
+               WHERE m.signal='risk' AND {non_stattrak_sql('m.item')}
+               AND json_type(m.detail,'$.review_types') IS NULL""",
         ).fetchall()
         for row in rows:
             result = json.loads(row['detail'])
@@ -894,6 +900,12 @@ def update_risk_labels():
                        WHERE run_id=? AND item=?""",
                     _result_fields(result) + (row['run_id'], row['item']),
                 )
+                if (row['run_id'] == run_id and result['signal'] == 'volatile' and result['needs_review']
+                        and (result.get('quote_at') or 0) >= time.time() - QUOTE_MAX_AGE):
+                    connection.execute(
+                        'UPDATE market_wear_queue SET review=1 WHERE run_id=? AND item=? AND done=1',
+                        (run_id, row['item']),
+                    )
             after += result['signal'] == 'risk'
     return before, after
 
@@ -985,6 +997,7 @@ def _check_holding(key, platform, fee):
 
 def _run(key, run_id, owner, *, until=None):
     try:
+        update_risk_labels(run_id)
         review_saved_early_buys(run_id)
         with client(key) as api, page_client() as site:
             _queue(api, run_id, owner)
@@ -1084,7 +1097,7 @@ def _run(key, run_id, owner, *, until=None):
 
 
 def _finish_review(run_id, owner, item, result):
-    if time.time() - result['quote_at'] > QUOTE_MAX_AGE:
+    if result['signal'] not in ('risk', 'volatile') and time.time() - result['quote_at'] > QUOTE_MAX_AGE:
         result.update(signal='wait', reason='候选报价已过期。需要新报价才能形成方向信号。')
     _commit_review(run_id, owner, item, result)
 

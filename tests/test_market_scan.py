@@ -238,6 +238,43 @@ class MarketSignalTests(unittest.TestCase):
         self.assertIsNone(unknown['metrics']['raw_demand'])
         self.assertIsNone(unknown['buy'])
 
+    def test_price_jump_is_reviewed_separately_from_bad_quotes(self):
+        prior = pd.DataFrame([{'t': NOW - 3600, 'price': 100., 'supply': 20, 'near_demand': 17}])
+        jump = assess(quotes(book(ask=108, demand=30, bid=105), now=NOW), 'YOUPIN', prior, .025)
+        self.assertEqual((jump['signal'], jump['review_types']), ('volatile', ['price_move']))
+        self.assertTrue(jump['needs_review'])
+        self.assertFalse(jump['buy_setup'])
+        self.assertIsNone(jump['candidate'])
+        self.assertIsNone(trade_plan(jump, NOW))
+        inverted = assess(quotes(book(ask=108, demand=30, bid=110), now=NOW), 'YOUPIN', prior, .025)
+        self.assertEqual((inverted['signal'], inverted['review_types']), ('risk', ['bid_cross', 'price_move']))
+        self.assertFalse(inverted['needs_review'])
+        steady = prior.assign(price=107.)
+        self.assertNotIn(assess(quotes(book(ask=108, demand=30, bid=105), now=NOW), 'YOUPIN', steady, .025)['signal'],
+                         ('volatile', 'risk'))
+
+    def test_saved_recent_price_jump_can_reenter_the_review_queue(self):
+        now = time.time()
+        item = 'AK-47 | Price Move (Factory New)'
+        prior = pd.DataFrame([{'t': NOW - 3600, 'price': 100., 'supply': 20, 'near_demand': 17}])
+        result = assess(quotes(book(ask=108, demand=30, bid=105), now=NOW), 'YOUPIN', prior, .025)
+        result.pop('review_types')
+        result.update(signal='risk', quote_at=int(now), needs_review=False)
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {
+            'RADAR_DB': str(Path(tmp) / 'risk.sqlite3'),
+        }):
+            with closing(scan._connect()) as c, c:
+                run_id = scan._new_round(c, 'YOUPIN', .025, 'owner', now)
+                c.execute('INSERT INTO market_population VALUES (?,?,?)', (item, 20_000, now))
+                c.execute('INSERT INTO market_latest VALUES (?,?,?,?,0)', ('YOUPIN', 'test', run_id, item))
+                c.execute('INSERT INTO market_items VALUES (?,?,?,?,?,?,?,?,?,?)',
+                          (run_id, item, item) + scan._result_fields(result))
+                c.execute('INSERT INTO market_wear_queue VALUES (?,?,?,?,0,1,0)', (run_id, 'test', item, '[]'))
+            scan.update_risk_labels(run_id)
+            self.assertEqual([row['item'] for row in scan.standings(run_id, 'volatile')], [item])
+            self.assertEqual(scan.standings(run_id, 'risk'), [])
+            self.assertEqual([row['item'] for row in scan._pending_reviews(run_id, 5)], [item])
+
     def test_pattern_needs_both_order_sides_and_price_context(self):
         history = {'24': {'supply_pct': -22, 'demand_pct': 24, 'price_pct': 1,
                           'supply': -10, 'demand': 10, 'elapsed_hours': 24.1}}

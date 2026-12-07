@@ -48,7 +48,7 @@ def _sample_rows(platform, hours, now):
                 LEFT JOIN snapshot_near_orders n ON n.item=s.item AND n.platform=s.platform AND n.t=s.t
                 LEFT JOIN snapshot_near_orders bn ON bn.item=h.item AND bn.platform=h.platform AND bn.t=h.t
                 WHERE l.platform=? AND s.t BETWEEN ? AND ? AND s.price>0 AND s.supply>=?
-                  AND m.signal!='risk' AND {non_stattrak_sql('l.item')}
+                  AND m.signal NOT IN ('risk','volatile') AND {non_stattrak_sql('l.item')}
                   AND p.fetched_at BETWEEN ? AND ? AND p.copies BETWEEN ? AND ?""",
             (offset + WINDOWS[hours], offset, MIN_BOOK, platform, now - QUOTE_MAX_AGE, now + FUTURE_TOLERANCE,
              MIN_BOOK, now - POPULATION_TTL, now, POPULATION_MIN, POPULATION_MAX),

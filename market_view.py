@@ -24,7 +24,7 @@ from trade_plan import BUY_STRONG, trade_plan
 from trade_plan_view import show_trade_plan
 
 STATE = {'running': '扫描中', 'pausing': '当前批次结束后暂停', 'paused': '已暂停', 'done': '已完成'}
-BOARDS = {'买入候选': 'buy', '折价观察': 'watch', '在售异动': 'supply', '出手候选': 'sell', '全部结果': 'all'}
+BOARDS = {'买入候选': 'buy', '折价观察': 'watch', '异动跟踪': 'supply', '出手候选': 'sell', '全部结果': 'all'}
 TREND_LABELS = {'buy': '偏强', 'sell': '偏弱', 'neutral': '方向未确认', 'missing': '待核验'}
 
 
@@ -130,6 +130,53 @@ def _supply_board(platform, now, detail_key):
     if item:
         st.button('查看报价和日周线', on_click=_set_detail, args=(detail_key, item), key=f'{detail_key}_chart')
         st.dataframe(_supply_table(supply_observations(platform, hours, since, item=item)), hide_index=True)
+
+
+def _activity_board(run, platform, now, detail_key):
+    mode = st.radio('跟踪类型', ['价格急涨跌', '在售量变化', '报价复核'], horizontal=True,
+                    key='market_activity_mode')
+    if mode == '在售量变化':
+        _supply_board(platform, now, detail_key)
+        return
+    signal, reason_type = 'volatile', None
+    if mode == '报价复核':
+        options = {'全部报价问题': None, '求购倒挂': 'bid_cross', '跨平台偏离': 'reference_gap'}
+        reason_type = options[st.selectbox('报价问题', list(options), key='market_quote_issue')]
+        signal = 'risk'
+        st.caption('先核对平台的真实挂单、同外观和更新时间。下一批有效报价到达后，雷达会重新分类。')
+    else:
+        st.caption('同平台约 1 小时涨跌达到 8%，或约 24 小时达到 20%。有可核对盘口的记录会排入日周线复核。')
+    term = st.text_input('搜索异动饰品', key='market_price_activity_search')
+    rows = standings(run['id'], signal, term=term, review_type=reason_type)
+    if not rows:
+        st.info('当前没有匹配的记录。')
+        return
+    st.caption(f'当前显示 {len(rows)} 款 · 报价时间为北京时间。'
+               + ('可搜索完整名称查看更多。' if len(rows) == 100 else ''))
+    table = []
+    for row in rows:
+        metric = row['metrics']
+        item = {
+            '饰品': row['label'], '在售价': metric.get('ask'),
+            '接口求购价': metric.get('raw_bid', metric.get('bid')), '在售件数': metric.get('raw_supply'),
+            '报价时间': _local_time(row['quote_at']),
+        }
+        if signal == 'volatile':
+            flow = row.get('flow', {})
+            for hours in ('1', '24'):
+                change = flow.get(hours, {}).get('price_pct')
+                item[f'{hours} 小时在售价'] = f'{change:+.1f}%' if change is not None else '缺历史'
+            technical = row.get('technical') or {}
+            for period, (label, _) in TIMEFRAMES.items():
+                item[label] = TREND_LABELS[technical.get(period, {}).get('side', 'missing')]
+        item['依据'] = ' · '.join(row['flags'])
+        table.append(item)
+    st.dataframe(table, hide_index=True)
+    labels = {row['item']: row['label'] for row in rows}
+    item = st.selectbox('查看复核详情', labels, index=None, format_func=labels.get,
+                        key=f'{detail_key}_activity_item')
+    if item:
+        st.button('查看报价和日周线', on_click=_set_detail, args=(detail_key, item), key=f'{detail_key}_activity')
 
 
 def _inspection_matches(cached, identity, row, now):
@@ -428,7 +475,7 @@ def _market_board(key, platforms, mobile):
         return
 
     if board == 'supply':
-        _supply_board(platform, now, detail_key)
+        _activity_board(run, platform, now, detail_key)
         return
     if board == 'watch':
         st.caption('低于参考限价且退出差额达标。日线走强后，周线企稳或同步转强可进入买入候选。')
