@@ -35,24 +35,56 @@ class AlertReliabilityTests(unittest.TestCase):
     def record(self, score, when=None):
         when = self.now if when is None else when
         row = dict(candidate('buy', score), quote_at=when, population_at=self.now)
+        return self.record_row(row)
+
+    def record_row(self, row):
+        when = row['quote_at']
         with self.connection:
             self.connection.execute(
                 'INSERT OR REPLACE INTO market_items VALUES (?,?,?,?,?,?,?,?,?,?)',
-                (self.run_id, ITEM, row['label'], 'buy', when, score, row['sell'], row['coverage'], 0,
+                (self.run_id, ITEM, row['label'], 'buy', when, row['buy'], row['sell'], row['coverage'], 0,
                  json.dumps(row)),
             )
             return alerts.record_buy_alert(self.connection, row, max(self.now, when))
 
-    def test_upgrade_reaches_strong_alert_once_within_cooldown(self):
+    def test_latest_ordinary_buy_sends_and_new_observations_respect_cooldown(self):
         self.assertTrue(self.record(63))
         self.assertTrue(self.record(67))
-        self.assertTrue(self.record(75))
-        self.assertFalse(self.record(75))
-        self.assertTrue(self.record(76, self.now + 60))
+        self.assertFalse(self.record(67))
+        reviewed = dict(candidate('buy', 66), quote_at=self.now)
+        provider = Mock()
+        provider.post.return_value.status_code = 200
+        provider.post.return_value.json.return_value = {'code': 0}
+        with patch.object(scan, 'inspect_item', return_value=reviewed):
+            alerts.deliver_next(self.now, api=provider, recheck=lambda alert: scan._confirm_notification_quote('key', alert))
+        self.assertTrue(self.record(68, self.now + 60))
+        alerts.deliver_next(self.now + 60, api=provider, recheck=lambda _: True)
+        provider.post.assert_called_once()
+        self.assertIn('66.0 分', provider.post.call_args.kwargs['data']['title'])
         rows = alerts.latest_alerts()
         self.assertEqual([(row['state'], bool(row['is_current'])) for row in rows], [
-            ('app', True), ('pending', False), ('app', False), ('app', False),
+            ('app', True), ('sent', False), ('app', False),
         ])
+
+    def test_stabilization_trial_can_send_below_sixty(self):
+        row = dict(candidate('buy', 48), buy_raw=48, buy_stage='early', quote_at=self.now, population_at=self.now)
+        row['metrics']['ask'] = 97
+        day = row['technical']['day']['chart']
+        row['technical']['day']['chart'] = [*day[:-1], day[-1] | {'ma5': 93}]
+        row['technical']['week'] = {
+            'side': 'neutral',
+            'chart': [{'l': 78, 'h': 100, 'c': 92}] * 3 + [{'l': 80, 'h': 99, 'c': 96, 'ma5': 93}],
+        }
+        row['long']['position'] = 35
+        self.assertTrue(self.record_row(row))
+        provider = Mock()
+        provider.post.return_value.status_code = 200
+        provider.post.return_value.json.return_value = {'code': 0}
+        with patch.object(scan, 'inspect_item', return_value=row):
+            alerts.deliver_next(self.now, api=provider, recheck=lambda alert: scan._confirm_notification_quote('key', alert))
+        provider.post.assert_called_once()
+        self.assertIn('48.0 分', provider.post.call_args.kwargs['data']['title'])
+        self.assertEqual(alerts.latest_alerts()[0]['state'], 'sent')
 
     def test_overnight_buy_and_sell_are_visible_by_default_with_both_timestamps(self):
         buy_at = self.now - 8 * 3600
@@ -96,7 +128,7 @@ class AlertReliabilityTests(unittest.TestCase):
         self.assertEqual([(r['created_at'], r['state']) for r in rows],
                          [(self.now + 60, 'app'), (self.now - 20, 'sent')])
 
-    def test_regular_market_review_logs_sell_for_a_currently_held_exact_item(self):
+    def test_regular_market_review_can_notify_a_currently_held_exact_item(self):
         record_purchase(ITEM, '出手测试饰品', 'YOUPIN', 2)
         row = dict(candidate('sell', 70), quote_at=self.now, flags=[])
         row['metrics']['net_bid'] = 93.6
@@ -105,10 +137,11 @@ class AlertReliabilityTests(unittest.TestCase):
                 'INSERT INTO market_items VALUES (?,?,?,?,?,?,?,?,?,?)',
                 (self.run_id, ITEM, row['label'], 'wait', self.now, row['buy'], 0, row['coverage'], 0, '{}'),
             )
-        with patch('market_alerts.send_wechat') as send:
+        with patch('market_alerts.send_wechat', return_value='sent') as send:
             scan._commit_review(self.run_id, 'test-worker', ITEM, row)
-        send.assert_not_called()
-        self.assertEqual([(r['item'], r['quantity']) for r in alerts.signal_history(side='sell')], [(ITEM, 2)])
+        send.assert_called_once()
+        self.assertEqual([(r['item'], r['quantity'], r['state']) for r in alerts.signal_history(side='sell')],
+                         [(ITEM, 2, 'sent')])
 
     def test_history_stays_visible_when_same_platform_revises_to_sell(self):
         self.record(76)
@@ -205,18 +238,18 @@ class AlertReliabilityTests(unittest.TestCase):
     def test_fresh_score_and_price_must_still_qualify(self):
         self.record(78)
         alert = alerts._claim(self.now)
-        inspected = dict(candidate('buy', 74.9), quote_at=self.now, flags=[])
+        inspected = dict(candidate('buy', 59.9), quote_at=self.now, flags=[])
         for field in ('item', 'label', 'platform', 'fee', 'population', 'population_at'):
             inspected.pop(field)
         with patch.object(scan, 'inspect_item', return_value=inspected):
             self.assertFalse(scan._confirm_notification_quote('test-key', alert))
-            self.assertEqual(scan.standings(self.run_id, 'buy')[0]['buy'], 74.9)
+            self.assertEqual(scan.standings(self.run_id, 'buy')[0]['buy'], 59.9)
             self.assertFalse(alerts.latest_alerts()[0]['is_current'])
-            inspected['buy'] = 76
+            inspected['buy'] = 62
             inspected['quote_at'] -= 1
             self.assertFalse(scan._confirm_notification_quote('test-key', alert))
             inspected['quote_at'] = self.now
-            self.assertEqual(scan._confirm_notification_quote('test-key', alert)['score'], 76)
+            self.assertEqual(scan._confirm_notification_quote('test-key', alert)['score'], 62)
             inspected['metrics']['ask'] = 99.22
             self.assertFalse(scan._confirm_notification_quote('test-key', alert))
         with patch.object(scan, 'inspect_item', side_effect=MCPError('暂时无法连接', retryable=True)):

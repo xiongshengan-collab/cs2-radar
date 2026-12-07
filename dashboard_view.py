@@ -11,13 +11,13 @@ from zoneinfo import ZoneInfo
 import streamlit as st
 from PIL import Image
 
-from market_alerts import latest_alerts, push_key, send_wechat, signal_history, signal_time
+from market_alerts import PUSH_DAILY_LIMIT, latest_alerts, push_key, send_wechat, signal_history, signal_time
 from market_scan import position_results, population_info
 from market_signals import ACTION_QUOTE_AGE
 from names_zh import zh
 from public_inventory import InventoryError, read_inventory
 from steam_watch import monitored_positions
-from trade_plan import BUY_STRONG, trade_plan
+from trade_plan import trade_plan
 
 STYLE = """
 <style>
@@ -165,7 +165,7 @@ def show_alerts(platforms):
         st.link_button('打开 Server酱 Turbo 获取 SendKey', 'https://sct.ftqq.com/docs/getting-started/sendkey/')
         st.caption('用微信扫码登录并绑定微信接收通道，再把 SendKey 填进运行雷达的 Secrets。')
         st.code('SERVERCHAN_SENDKEY = "你的 SendKey"', language='toml')
-        st.caption(f'达标的持仓卖出提醒与 {BUY_STRONG} 分起的强买入提醒共用每天最多 5 次自动推送。')
+        st.caption(f'通过复核的买入和持仓出手信号均可推送。每日共用最多 {PUSH_DAILY_LIMIT} 条微信自动提醒。')
         if configured and st.button('发送一条微信测试', key='test_wechat'):
             state = send_wechat('CS2 雷达连接测试', '雷达已连接微信提醒。')
             if state == 'sent':

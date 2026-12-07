@@ -34,7 +34,7 @@ from steam_open import (
 )
 from steam_watch import monitored_positions, next_position, sync_steam
 from public_inventory import InventoryError
-from trade_plan import BUY_STRONG, trade_plan
+from trade_plan import trade_plan
 
 LEASE_SECONDS = 180
 OPEN_KLINE_INTERVAL = .65
@@ -889,7 +889,7 @@ def _commit_review(run_id, owner, item, result):
             if item in monitored_positions(now):
                 held_review = latest_result(sell_platform, item)
                 if held_review:
-                    notify_exit(dict(held_review, item=item, platform=sell_platform), now, push=False)
+                    notify_exit(dict(held_review, item=item, platform=sell_platform), now)
         except sqlite3.Error:
             logging.getLogger(__name__).warning('本次扫描的持仓出手记录暂无法写入，将在持仓复核时重试。')
 
@@ -1011,7 +1011,8 @@ def _update_checked_signal(alert, current):
         connection.execute('BEGIN IMMEDIATE')
         prior = connection.execute(
             """SELECT m.detail FROM market_latest l JOIN market_items m ON m.run_id=l.run_id AND m.item=l.item
-               WHERE l.platform=? AND l.item=? AND l.run_id=? AND m.signal='buy' AND m.buy=? AND m.quote_at=?""",
+               WHERE l.platform=? AND l.item=? AND l.run_id=? AND m.buy=? AND m.quote_at=?
+               AND (m.signal='buy' OR (m.signal='wait' AND json_extract(m.detail,'$.candidate')='buy'))""",
             (alert['platform'], alert['item'], alert['run_id'], alert['score'], alert['quote_at']),
         ).fetchone()
         if prior is None:
@@ -1045,7 +1046,7 @@ def _confirm_notification_quote(key, alert):
     scored = with_volume_score(current, current.get('volume_check'), now)
     row = dict(scored, fee=alert['fee'], population=alert['population'], population_at=alert['population_at'])
     plan = trade_plan(row, now)
-    if (not plan or not plan['ready'] or scored['buy'] < BUY_STRONG
+    if (scored['signal'] != 'buy' or not plan or not plan['ready']
             or current['metrics']['ask'] > float(alert['max_price'])):
         _update_checked_signal(alert, current)
         return False

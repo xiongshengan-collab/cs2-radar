@@ -19,11 +19,12 @@ from market_volume import SALES_SCHEMA, early_volume_conflict, volume_blocks, vo
 from names_zh import is_stattrak, non_stattrak_sql
 from radar_core import db
 from steam_watch import monitored_positions
-from trade_plan import BUY_STRONG, trade_plan
+from trade_plan import trade_plan
 
 COOLDOWN = 12 * 3600
 PUSH_DAILY_LIMIT = 5
 RECHECK_INTERVAL = 120
+BUY_PUSH_STATES = "('sent','sending','failed','uncertain')"
 
 # The push provider places its credential in the request path.
 logging.getLogger('httpx').setLevel(logging.WARNING)
@@ -56,6 +57,7 @@ CREATE TABLE IF NOT EXISTS market_alerts (
 );
 CREATE INDEX IF NOT EXISTS market_alert_items ON market_alerts(platform,item,created_at);
 CREATE INDEX IF NOT EXISTS market_alert_observation ON market_alerts(platform,item,quote_at);
+CREATE INDEX IF NOT EXISTS market_alert_push_time ON market_alerts(platform,item,push_attempt_at);
 CREATE INDEX IF NOT EXISTS market_alert_time ON market_alerts(created_at,id);
 CREATE TABLE IF NOT EXISTS market_exit_alerts (
     id INTEGER PRIMARY KEY, platform TEXT NOT NULL, item TEXT NOT NULL, label TEXT NOT NULL,
@@ -101,23 +103,28 @@ def record_buy_alert(connection, row, now):
     if not plan or not plan['ready']:
         return False
     observed = (row['platform'], row['item'], row['quote_at'], row['buy'])
-    if connection.execute(
-        'SELECT 1 FROM market_alerts WHERE platform=? AND item=? AND quote_at=? AND score=? LIMIT 1', observed,
-    ).fetchone():
-        return False
-    strong = row['buy'] >= BUY_STRONG and scored['buy'] >= BUY_STRONG
-    cooling_down = strong and connection.execute(
-        """SELECT 1 FROM market_alerts WHERE platform=? AND item=? AND created_at>=?
-           AND score>=? AND state!='app' LIMIT 1""",
-        (row['platform'], row['item'], now - COOLDOWN, BUY_STRONG),
+    recorded = connection.execute(
+        'SELECT id,state FROM market_alerts WHERE platform=? AND item=? AND quote_at=? AND score=? ORDER BY id DESC LIMIT 1',
+        observed,
     ).fetchone()
+    if recorded and recorded[1] != 'app':
+        return False
+    cooling_down = connection.execute(
+        f"""SELECT 1 FROM market_alerts WHERE platform=? AND item=? AND push_attempt_at>=?
+            AND state IN {BUY_PUSH_STATES} LIMIT 1""",
+        (row['platform'], row['item'], now - COOLDOWN),
+    ).fetchone()
+    if recorded:
+        if not cooling_down:
+            connection.execute("UPDATE market_alerts SET state='pending' WHERE id=?", (recorded[0],))
+        return False
     score_text = f'触发时综合买入分 {scored["buy"]:.1f}。'
     reason = '\n\n'.join((score_text, *decision_evidence(scored)))
     connection.execute(
         """INSERT INTO market_alerts(platform,item,label,score,quote_at,created_at,max_price,target,reason,state)
            VALUES (?,?,?,?,?,?,?,?,?,?)""",
         (row['platform'], row['item'], row['label'], row['buy'], row['quote_at'], int(now),
-         str(plan['price']), str(plan['target']), reason, 'pending' if strong and not cooling_down else 'app'),
+         str(plan['price']), str(plan['target']), reason, 'app' if cooling_down else 'pending'),
     )
     return True
 
@@ -199,8 +206,8 @@ def _attempts_today(connection, now):
     today = datetime.fromtimestamp(now, ZoneInfo('Asia/Shanghai')).replace(hour=0, minute=0, second=0, microsecond=0)
     after = today.timestamp()
     buy = connection.execute(
-        """SELECT COUNT(*) FROM market_alerts WHERE push_attempt_at>=?
-           AND state IN ('sent','sending','failed','uncertain')""", (after,),
+        f"""SELECT COUNT(*) FROM market_alerts WHERE push_attempt_at>=?
+            AND state IN {BUY_PUSH_STATES}""", (after,),
     ).fetchone()[0]
     sell = connection.execute(
         'SELECT COUNT(*) FROM market_exit_alerts WHERE push_attempt_at>=?', (after,),
@@ -301,11 +308,17 @@ def _claim(now):
             f"""SELECT a.*,r.id AS run_id,r.fee,p.copies AS population,p.fetched_at AS population_at
                 FROM market_alerts a JOIN market_latest l ON l.platform=a.platform AND l.item=a.item
                 JOIN market_runs r ON r.id=l.run_id JOIN market_population p ON p.item=a.item
-                WHERE a.state='pending' AND a.score>=:strong
+                WHERE a.state='pending'
                 AND (a.push_attempt_at IS NULL OR a.push_attempt_at<=:retry_before)
                 AND EXISTS(SELECT 1 {LIVE_OBSERVATION})
+                AND NOT EXISTS(
+                    SELECT 1 FROM market_alerts previous
+                    WHERE previous.platform=a.platform AND previous.item=a.item
+                      AND previous.push_attempt_at>=:cooldown_after
+                      AND previous.state IN {BUY_PUSH_STATES}
+                )
                 ORDER BY a.score DESC,a.id LIMIT 1""",
-            dict(_bounds(now), strong=BUY_STRONG, retry_before=now - RECHECK_INTERVAL),
+            dict(_bounds(now), retry_before=now - RECHECK_INTERVAL, cooldown_after=now - COOLDOWN),
         ).fetchone()
         if alert is not None:
             connection.execute(
@@ -350,3 +363,7 @@ def deliver_next(now=None, *, api=None, recheck):
     state = send_wechat(title, message, key=key, api=api)
     with closing(_db()) as connection, connection:
         connection.execute('UPDATE market_alerts SET state=? WHERE id=?', (state, alert['id']))
+        connection.execute(
+            "UPDATE market_alerts SET state='app' WHERE platform=? AND item=? AND state='pending'",
+            (alert['platform'], alert['item']),
+        )
