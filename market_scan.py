@@ -74,6 +74,10 @@ CREATE TABLE IF NOT EXISTS market_population_runs (
 CREATE TABLE IF NOT EXISTS market_holders (
     item TEXT PRIMARY KEY, holders INTEGER NOT NULL, fetched_at REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS market_position_reviews (
+    item TEXT NOT NULL, platform TEXT NOT NULL, fee REAL NOT NULL, observed_at REAL NOT NULL,
+    detail TEXT NOT NULL, PRIMARY KEY(item,platform)
+);
 """
 
 
@@ -177,20 +181,58 @@ def standings(run_id, signal, include_old=False, term='', min_buy=BUY_SCORE_MIN)
     ) for row in rows]
 
 
-def latest_result(platform, item):
+def _observation_time(result, checked_at):
+    observed = result.get('quote_at') or result.get('metrics', {}).get('source_time')
+    return observed if observed and 0 < observed <= time.time() + 300 else checked_at
+
+
+def save_position_review(platform, item, fee, result):
     if is_stattrak(item):
-        return None
+        return
+    observed_at = _observation_time(result, time.time())
+    with closing(_connect()) as connection, connection:
+        connection.execute(
+            """INSERT INTO market_position_reviews VALUES (?,?,?,?,?)
+               ON CONFLICT(item,platform) DO UPDATE SET fee=excluded.fee, observed_at=excluded.observed_at,
+                   detail=excluded.detail WHERE excluded.observed_at>=market_position_reviews.observed_at""",
+            (item, platform, fee, observed_at, json.dumps(result, ensure_ascii=False, allow_nan=False)),
+        )
+
+
+def position_results(items):
+    """Return the newest bulk or exact-wear review per held item and platform."""
+    names = list(dict.fromkeys(item for item in items if not is_stattrak(item)))
+    if not names:
+        return {}
+    chosen = {}
     with closing(_connect()) as connection:
-        row = connection.execute(
-            """SELECT r.fee,m.detail,p.copies,p.fetched_at FROM market_latest l
-               JOIN market_items m ON m.run_id=l.run_id AND m.item=l.item
-               LEFT JOIN market_population p ON p.item=m.item
-               JOIN market_runs r ON r.id=m.run_id WHERE l.platform=? AND l.item=?""",
-            (platform, item),
-        ).fetchone()
-    if row is None:
-        return None
-    return dict(fee=row['fee'], population=row['copies'], population_at=row['fetched_at'], **json.loads(row['detail']))
+        for start in range(0, len(names), 400):
+            batch = names[start:start + 400]
+            placeholders = ','.join('(?)' for _ in batch)
+            rows = connection.execute(
+                f"""WITH held(item) AS (VALUES {placeholders})
+                    SELECT l.item,l.platform,r.fee,m.detail,p.copies,p.fetched_at,r.started_at AS observed_at,0 AS exact
+                    FROM held h JOIN market_latest l ON l.item=h.item
+                    JOIN market_items m ON m.run_id=l.run_id AND m.item=l.item
+                    JOIN market_runs r ON r.id=m.run_id LEFT JOIN market_population p ON p.item=l.item
+                    UNION ALL
+                    SELECT w.item,w.platform,w.fee,w.detail,p.copies,p.fetched_at,w.observed_at,1
+                    FROM held h JOIN market_position_reviews w ON w.item=h.item
+                    LEFT JOIN market_population p ON p.item=w.item""", batch,
+            )
+            for row in rows:
+                detail = json.loads(row['detail'])
+                observed_at = row['observed_at'] if row['exact'] else _observation_time(detail, row['observed_at'])
+                rank = (observed_at, row['exact'])
+                key = (row['item'], row['platform'])
+                if key not in chosen or rank >= chosen[key][0]:
+                    detail.update(fee=row['fee'], population=row['copies'], population_at=row['fetched_at'])
+                    chosen[key] = rank, detail
+    return {key: detail for key, (_, detail) in chosen.items()}
+
+
+def latest_result(platform, item):
+    return position_results([item]).get((item, platform))
 
 
 def population_info(item):
@@ -742,6 +784,7 @@ def _check_holding(key, platform, fee):
             return
         item, _, _ = position
         row = inspect_item(key, item, platform, fee)
+        save_position_review(platform, item, fee, row)
         notify_exit(dict(row, item=item, platform=platform, fee=fee), time.time())
     except (InventoryError, MCPError, ValueError, sqlite3.Error):
         logging.getLogger(__name__).warning('本次持仓复核暂不可用，将继续扫描其他饰品。')

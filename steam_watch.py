@@ -116,10 +116,14 @@ def sync_steam(*, force=False, now=None):
     return True
 
 
+def steam_inventory_is_current(snapshot, now):
+    return bool(snapshot and snapshot['available'] and snapshot['read_at'] and 0 <= now - snapshot['read_at'] <= MAX_AGE)
+
+
 def monitored_positions(now):
     snapshot = steam_snapshot()
     if snapshot is not None:
-        if not snapshot['available'] or not snapshot['read_at'] or not 0 <= now - snapshot['read_at'] <= MAX_AGE:
+        if not steam_inventory_is_current(snapshot, now):
             return {}
         positions = {item: (zh(item), quantity) for item, quantity in snapshot['counts'].items()}
     else:
