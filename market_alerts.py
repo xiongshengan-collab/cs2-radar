@@ -55,6 +55,8 @@ CREATE TABLE IF NOT EXISTS market_alerts (
     state TEXT NOT NULL, push_attempt_at INTEGER
 );
 CREATE INDEX IF NOT EXISTS market_alert_items ON market_alerts(platform,item,created_at);
+CREATE INDEX IF NOT EXISTS market_alert_observation ON market_alerts(platform,item,quote_at);
+CREATE INDEX IF NOT EXISTS market_alert_time ON market_alerts(created_at,id);
 CREATE TABLE IF NOT EXISTS market_exit_alerts (
     id INTEGER PRIMARY KEY, platform TEXT NOT NULL, item TEXT NOT NULL, label TEXT NOT NULL,
     score REAL NOT NULL, quantity INTEGER NOT NULL, quote_at INTEGER NOT NULL,
@@ -62,6 +64,8 @@ CREATE TABLE IF NOT EXISTS market_exit_alerts (
     state TEXT NOT NULL, push_attempt_at INTEGER
 );
 CREATE INDEX IF NOT EXISTS market_exit_items ON market_exit_alerts(platform,item,created_at);
+CREATE INDEX IF NOT EXISTS market_exit_observation ON market_exit_alerts(platform,item,quote_at);
+CREATE INDEX IF NOT EXISTS market_exit_time ON market_exit_alerts(created_at,id);
 """
 
 
@@ -96,20 +100,24 @@ def record_buy_alert(connection, row, now):
     plan = trade_plan(scored, now)
     if not plan or not plan['ready']:
         return False
-    strong = row['buy'] >= BUY_STRONG and scored['buy'] >= BUY_STRONG
-    recent, strong_sent = connection.execute(
-        """SELECT COUNT(*), MAX(score>=? AND state!='app')
-           FROM market_alerts WHERE platform=? AND item=? AND created_at>=?""",
-        (BUY_STRONG, row['platform'], row['item'], now - COOLDOWN),
-    ).fetchone()
-    if recent and (not strong or strong_sent):
+    observed = (row['platform'], row['item'], row['quote_at'], row['buy'])
+    if connection.execute(
+        'SELECT 1 FROM market_alerts WHERE platform=? AND item=? AND quote_at=? AND score=? LIMIT 1', observed,
+    ).fetchone():
         return False
-    reason = '\n\n'.join(decision_evidence(scored))
+    strong = row['buy'] >= BUY_STRONG and scored['buy'] >= BUY_STRONG
+    cooling_down = strong and connection.execute(
+        """SELECT 1 FROM market_alerts WHERE platform=? AND item=? AND created_at>=?
+           AND score>=? AND state!='app' LIMIT 1""",
+        (row['platform'], row['item'], now - COOLDOWN, BUY_STRONG),
+    ).fetchone()
+    score_text = f'触发时综合买入分 {scored["buy"]:.1f}。'
+    reason = '\n\n'.join((score_text, *decision_evidence(scored)))
     connection.execute(
         """INSERT INTO market_alerts(platform,item,label,score,quote_at,created_at,max_price,target,reason,state)
            VALUES (?,?,?,?,?,?,?,?,?,?)""",
         (row['platform'], row['item'], row['label'], row['buy'], row['quote_at'], int(now),
-         str(plan['price']), str(plan['target']), reason, 'pending' if strong else 'app'),
+         str(plan['price']), str(plan['target']), reason, 'pending' if strong and not cooling_down else 'app'),
     )
     return True
 
@@ -124,17 +132,54 @@ def latest_alerts():
             f"FROM market_alerts a LEFT JOIN skinport_sales s ON s.item=a.item "
             f"WHERE {non_stattrak_sql('a.item')} ORDER BY a.id DESC LIMIT 30", _bounds(now),
         ).fetchall()
+    return [_buy_live_status(dict(row), now) for row in rows]
+
+
+def _buy_live_status(alert, now):
+    detail = alert.pop('live_detail')
+    fetched_at, versions = alert.pop('fetched_at'), alert.pop('versions')
+    base = json.loads(detail) if detail else {}
+    check = volume_check(base.get('technical'), fetched_at, json.loads(versions or '[]'), now) if detail else None
+    scored = with_volume_score(base, check, now)
+    early_conflict = scored.get('buy_stage') == 'early' and early_volume_conflict(check, now)
+    alert['is_current'] = (detail is not None and scored.get('signal', 'buy') == 'buy'
+                           and not early_conflict and not volume_blocks(check, 'buy', now))
+    alert['current_score'] = scored.get('buy') if alert['is_current'] else None
+    return alert
+
+
+def signal_history(*, side='all', since=0, limit=21, now=None):
+    now = time.time() if now is None else now
+    with closing(_db()) as connection:
+        has_market = connection.execute("SELECT 1 FROM sqlite_master WHERE name='market_latest'").fetchone()
+        live_detail = f"CASE WHEN a.side='buy' THEN (SELECT m.detail {LIVE_OBSERVATION}) END" if has_market else 'NULL'
+        rows = connection.execute(
+            f"""WITH timeline AS (
+                    SELECT 'buy' AS side,id,platform,item,label,score,quote_at,created_at,max_price AS price,
+                           target, NULL AS net, NULL AS quantity,reason,state
+                    FROM market_alerts WHERE :side IN ('all','buy') AND created_at>=:since
+                        AND {non_stattrak_sql('item')}
+                    UNION ALL
+                    SELECT 'sell',id,platform,item,label,score,quote_at,created_at,price,
+                           NULL, net, quantity,reason,state
+                    FROM market_exit_alerts WHERE :side IN ('all','sell') AND created_at>=:since
+                        AND {non_stattrak_sql('item')}
+                    ORDER BY created_at DESC,id DESC,side LIMIT :limit
+                )
+                SELECT a.*, {live_detail} AS live_detail,
+                       s.fetched_at,s.versions
+                FROM timeline a LEFT JOIN skinport_sales s ON s.item=a.item AND a.side='buy'
+                ORDER BY a.created_at DESC,a.id DESC,a.side""",
+            dict(_bounds(now), side=side, since=since, limit=limit),
+        ).fetchall()
     output = []
     for row in rows:
         alert = dict(row)
-        detail = alert.pop('live_detail')
-        base = json.loads(detail) if detail else {}
-        check = volume_check(base.get('technical'), alert.pop('fetched_at'), json.loads(alert.pop('versions') or '[]'), now)
-        scored = with_volume_score(base, check, now)
-        early_conflict = scored.get('buy_stage') == 'early' and early_volume_conflict(check, now)
-        alert['is_current'] = (detail is not None and scored.get('signal', 'buy') == 'buy'
-                               and not early_conflict and not volume_blocks(check, 'buy', now))
-        alert['current_score'] = scored.get('buy') if alert['is_current'] else None
+        if alert['side'] == 'buy':
+            _buy_live_status(alert, now)
+        else:
+            for field in ('live_detail', 'fetched_at', 'versions'):
+                alert.pop(field)
         output.append(alert)
     return output
 
@@ -144,6 +189,10 @@ def latest_exit_alerts():
         return [dict(row) for row in connection.execute(
             'SELECT * FROM market_exit_alerts ORDER BY id DESC LIMIT 30',
         )]
+
+
+def signal_time(timestamp):
+    return datetime.fromtimestamp(timestamp, ZoneInfo('Asia/Shanghai')).strftime('%Y-%m-%d %H:%M:%S')
 
 
 def _attempts_today(connection, now):
@@ -180,7 +229,7 @@ def send_wechat(title, message, *, key=None, api=None):
     return 'failed'
 
 
-def notify_exit(row, now, *, api=None):
+def notify_exit(row, now, *, api=None, push=True):
     if row['signal'] != 'sell' or is_stattrak(row['item']):
         return False
     position = monitored_positions(now).get(row['item'])
@@ -192,34 +241,40 @@ def notify_exit(row, now, *, api=None):
         return False
     metric = row['metrics']
     reason = '\n\n'.join(decision_evidence(row))
-    key = push_key()
+    key = push_key() if push else ''
     with closing(_db()) as connection, connection:
         connection.execute('BEGIN IMMEDIATE')
-        recent = connection.execute(
-            '''SELECT id,state FROM market_exit_alerts WHERE platform=? AND item=? AND created_at>=?
-               ORDER BY id DESC LIMIT 1''',
-            (row['platform'], row['item'], now - COOLDOWN),
+        recorded = connection.execute(
+            '''SELECT id,state,created_at FROM market_exit_alerts WHERE platform=? AND item=? AND quote_at=?
+               AND score=? AND quantity=? ORDER BY id DESC LIMIT 1''',
+            (row['platform'], row['item'], row['quote_at'], row['sell'], quantity),
         ).fetchone()
-        send = bool(key) and _attempts_today(connection, now) < PUSH_DAILY_LIMIT
-        if recent is not None and (recent['state'] != 'app' or not send):
-            return False
-        fields = (row['sell'], quantity, row['quote_at'], int(now), str(plan['price']),
-                  f'{metric["net_bid"]:.2f}', reason, 'sending' if send else 'app', int(now) if send else None)
-        if recent is None:
+        cooling_down = key and connection.execute(
+            '''SELECT 1 FROM market_exit_alerts WHERE platform=? AND item=? AND created_at>=?
+               AND push_attempt_at>=? LIMIT 1''',
+            (row['platform'], row['item'], now - COOLDOWN - ACTION_QUOTE_AGE, now - COOLDOWN),
+        ).fetchone()
+        send = bool(key) and not cooling_down and _attempts_today(connection, now) < PUSH_DAILY_LIMIT
+        if recorded is None:
             alert_id = connection.execute(
                 '''INSERT INTO market_exit_alerts(platform,item,label,score,quantity,quote_at,created_at,price,net,reason,state,push_attempt_at)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?)''', (row['platform'], row['item'], label, *fields),
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?)''',
+                (row['platform'], row['item'], label, row['sell'], quantity, row['quote_at'], int(now),
+                 str(plan['price']), f'{metric["net_bid"]:.2f}', reason, 'sending' if send else 'app', int(now) if send else None),
             ).lastrowid
         else:
-            alert_id = recent['id']
+            if not send or recorded['state'] != 'app':
+                return False
+            alert_id = recorded['id']
             connection.execute(
-                '''UPDATE market_exit_alerts SET score=?,quantity=?,quote_at=?,created_at=?,price=?,net=?,reason=?,state=?,push_attempt_at=?
-                   WHERE id=?''', (*fields, alert_id),
+                "UPDATE market_exit_alerts SET state='sending',push_attempt_at=? WHERE id=?", (int(now), alert_id),
             )
     if send:
         title = f'CS2 持仓出手提醒 {row["sell"]:.1f} 分'
         source = '已登记买入，重点跟踪。' if position['registered_quantity'] else '来自已核对的 Steam 库存。'
-        message = (f'{label} · {row["item"]}\n\n平台 {row["platform"]}，核对持有 {quantity} 件。'
+        recorded_at = recorded['created_at'] if recorded else int(now)
+        message = (f'{label} · {row["item"]}\n\n记录时间 {signal_time(recorded_at)}（北京时间）。'
+                   f'平台 {row["platform"]}，核对持有 {quantity} 件。'
                    f'{source}'
                    f'参考求购 ¥{plan["price"]}，扣费后约 ¥{metric["net_bid"]:.2f} / 件。'
                    f'请先核对当前可交付的件数，再在「我的库存」查看分批计划。\n\n{reason}')
@@ -289,6 +344,7 @@ def deliver_next(now=None, *, api=None, recheck):
     details = checked if isinstance(checked, dict) else alert
     title = f'CS2 买入提醒 {details["score"]:.1f} 分'
     message = (f'{alert["label"]}\n\n{alert["item"]}\n\n'
+               f'记录时间 {signal_time(alert["created_at"])}（北京时间）。'
                f'复核后的每件限价 ¥{details["max_price"]}，扣费目标挂牌 ¥{details["target"]}。'
                f'先看雷达里的最新盘口与预算，首笔以 1 件试单做复核。\n\n{details["reason"]}')
     state = send_wechat(title, message, key=key, api=api)

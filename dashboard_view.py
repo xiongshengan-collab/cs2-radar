@@ -11,7 +11,7 @@ from zoneinfo import ZoneInfo
 import streamlit as st
 from PIL import Image
 
-from market_alerts import latest_alerts, latest_exit_alerts, push_key, send_wechat
+from market_alerts import latest_alerts, push_key, send_wechat, signal_history, signal_time
 from market_scan import position_results, population_info
 from market_signals import ACTION_QUOTE_AGE
 from names_zh import zh
@@ -138,10 +138,6 @@ def show_navigation():
                         key='radar_page', on_change=change_page, horizontal=True, label_visibility='collapsed')
 
 
-def _time(timestamp):
-    return datetime.fromtimestamp(timestamp, ZoneInfo('Asia/Shanghai')).strftime('%m-%d %H:%M')
-
-
 @st.fragment(run_every=12)
 def show_alert_status():
     try:
@@ -163,9 +159,9 @@ def show_alert_status():
 
 @st.fragment(run_every=12)
 def show_alerts(platforms):
-    st.subheader('买卖提醒')
+    st.subheader('买卖信号记录')
     configured = bool(push_key())
-    with st.expander('连接微信', expanded=not configured):
+    with st.expander('连接微信'):
         st.link_button('打开 Server酱 Turbo 获取 SendKey', 'https://sct.ftqq.com/docs/getting-started/sendkey/')
         st.caption('用微信扫码登录并绑定微信接收通道，再把 SendKey 填进运行雷达的 Secrets。')
         st.code('SERVERCHAN_SENDKEY = "你的 SendKey"', language='toml')
@@ -176,89 +172,61 @@ def show_alerts(platforms):
                 st.success('Server酱已接收测试，请查看绑定的微信。')
             else:
                 st.warning('测试没有收到发送成功回执。请核对微信通道、SendKey 和额度。')
-    direction = st.radio('提醒类型', ('持仓出手', '买入候选'), horizontal=True)
-    if direction == '持仓出手':
-        _show_exit_alerts(platforms)
-        return
+    directions = {'全部信号': 'all', '买入': 'buy', '持仓出手': 'sell'}
+    direction = st.radio('信号类型', list(directions), horizontal=True, key='signal_direction')
+    periods = {'近 24 小时': 86400, '近 7 天': 7 * 86400, '全部时间': 0}
+    period = st.selectbox('记录范围', list(periods), key='signal_period')
+    count_key = f'signal_history_limit_{directions[direction]}_{periods[period]}'
+    limit = st.session_state.get(count_key, 20)
+    now = time.time()
+    since = now - periods[period] if periods[period] else 0
     try:
-        rows = latest_alerts()
+        rows = signal_history(side=directions[direction], since=since, limit=limit + 1, now=now)
+        visible = rows[:limit]
+        recent_exit_items = {row['item'] for row in visible if row['side'] == 'sell'
+                             and -300 <= now - row['quote_at'] <= ACTION_QUOTE_AGE}
+        positions = monitored_positions(now) if recent_exit_items else {}
+        reviews = position_results(recent_exit_items.intersection(positions))
     except sqlite3.Error:
-        st.error('暂时无法读取买入提醒。')
+        st.error('暂时无法读取买卖信号记录。')
         return
-    if not rows:
-        st.info('暂无新买入提醒。扫描确认达标后的记录会显示在这里。')
+    if not visible:
+        st.info('此范围暂无信号记录。后台确认达标后会自动记在这里。')
         return
-    st.session_state.last_seen_buy_alert = rows[0]['id']
-    history = st.toggle('显示历史提醒', value=False)
-    if not history:
-        rows = [row for row in rows if row.get('is_current')]
-        if not rows:
-            st.info('当前没有仍然有效的买入提醒。可以查看历史触发记录。')
-            return
+    seen = st.session_state.get('last_seen_buy_alert', 0)
+    st.session_state.last_seen_buy_alert = max(seen, max((row['id'] for row in visible if row['side'] == 'buy'), default=0))
+    st.caption('按记录时间从新到旧排列，时间均为北京时间。')
     status = {
-        'pending': '等待推送' if configured else '站内提醒', 'sent': '推送服务已接收', 'sending': '已提交发送',
-        'expired': '推送窗口已过', 'failed': '推送失败', 'uncertain': '推送结果待确认', 'app': '站内提醒',
+        'pending': '等待推送' if configured else '已记录', 'sent': '微信推送服务已接收', 'sending': '已提交发送',
+        'expired': '推送窗口已过', 'failed': '推送失败', 'uncertain': '推送结果待确认', 'app': '已记录',
         'changed': '最新盘口未通过复核',
     }
-    for row in rows:
-        current = bool(row.get('is_current'))
+    for row in visible:
+        buy = row['side'] == 'buy'
+        result = reviews.get((row['item'], row['platform']))
+        current = bool(row.get('is_current')) if buy else bool(
+            result and result['signal'] == 'sell' and result['quote_at'] == row['quote_at']
+            and result['sell'] == row['score'] and trade_plan(result, now)['steps'])
         live_score = row.get('current_score')
-        score = live_score if current and live_score is not None else row['score']
+        score = f'{live_score:.1f} 分' if live_score is not None else f'{row["score"]:.1f} {"基础分" if buy else "分"}'
+        signal = '买入' if buy else '持仓出手'
+        validity = '当前有效' if current else '历史信号 · 下单前重新复核'
         with st.container(border=True):
-            st.write(f'**{row["label"]} · {score:.1f} 分**')
-            st.caption(f'{platforms.get(row["platform"], row["platform"])} · 北京时间 {_time(row["created_at"])} · {status[row["state"]]}')
-            if current:
-                st.write(f'观察入场价不超过 ¥{row["max_price"]}。扣费后留出 2% 的目标挂牌价 ¥{row["target"]}。')
-                st.markdown(f'[打开这件饰品的扫描结果](?view=market&platform={row["platform"]}&item={quote(row["item"], safe="")})')
+            st.write(f'**{signal} · {row["label"]} · {score}**')
+            platform = platforms.get(row['platform'], row['platform'])
+            st.caption(f'记录时间 {signal_time(row["created_at"])} · {platform} · {validity} · {status.get(row["state"], "已记录")}')
+            st.caption(f'报价时间 {signal_time(row["quote_at"])}')
+            if buy:
+                st.write(f'触发时参考买入限价 ¥{row["price"]}，目标挂牌价 ¥{row["target"]}。')
             else:
-                st.caption('历史信号 · 当时的报价、得分或存世量条件已失效，请重新查询。')
+                st.write(f'触发时持有 {row["quantity"]} 件，参考求购 ¥{row["price"]}，扣费后约 ¥{row["net"]}／件。')
+            if current:
+                st.markdown(f'[打开最新综合判断](?view=market&platform={row["platform"]}&item={quote(row["item"], safe="")})')
             with st.expander('查看触发依据'):
                 st.write(row['reason'])
                 st.caption(row['item'])
-
-
-def _show_exit_alerts(platforms):
-    try:
-        rows = latest_exit_alerts()
-        now = time.time()
-        positions = monitored_positions(now) if rows else {}
-        reviews = position_results({row['item'] for row in rows if row['item'] in positions})
-    except sqlite3.Error:
-        st.error('暂时无法读取持仓出手提醒。')
-        return
-    if not rows:
-        st.info('暂无持仓出手提醒。关联 Steam 库存或登记持仓后，后台会单独复核你持有的外观。')
-        return
-    history = st.toggle('显示历史出手提醒', value=False)
-    active = []
-    for row in rows:
-        result = reviews.get((row['item'], row['platform']))
-        current = bool(result and result['signal'] == 'sell'
-                       and -300 <= now - row['quote_at'] <= ACTION_QUOTE_AGE
-                       and trade_plan(result, now)['steps'])
-        if history or current:
-            active.append((row, current))
-    if not active:
-        st.info('当前没有有效的持仓出手提醒。')
-        return
-    active.sort(key=lambda entry: (
-        not entry[1], not positions.get(entry[0]['item'], {}).get('registered_quantity'), -entry[0]['id'],
-    ))
-    for row, current in active:
-        with st.container(border=True):
-            st.write(f'**{row["label"]} · 出手 {row["score"]:.1f} 分**')
-            st.caption(f'{platforms.get(row["platform"], row["platform"])} · {_time(row["created_at"])} · 当时核实持有 {row["quantity"]} 件')
-            if current:
-                if positions[row['item']]['registered_quantity']:
-                    st.caption('登记买入 · 重点跟踪')
-                st.write(f'触发时参考求购 ¥{row["price"]}，扣费后约 ¥{row["net"]} / 件。')
-            else:
-                st.caption('历史触发记录')
-            if row['state'] == 'sent':
-                st.caption('Server酱已接收推送')
-            with st.expander('核对触发依据'):
-                st.write(row['reason'])
-                st.caption(row['item'])
+    if len(rows) > limit:
+        st.button('再看 20 条', key=f'{count_key}_more', on_click=st.session_state.update, args=({count_key: limit + 20},))
 
 
 def show_public_inventory():
@@ -278,7 +246,8 @@ def show_public_inventory():
     result = st.session_state.get('public_inventory_result')
     if result is None:
         return
-    st.caption(f'核验时间 {_time(result["read_at"])} · 已读取 {result["total"]:,} 条库存记录')
+    stamp = datetime.fromtimestamp(result['read_at'], ZoneInfo('Asia/Shanghai')).strftime('%m-%d %H:%M')
+    st.caption(f'核验时间 {stamp} · 已读取 {result["total"]:,} 条库存记录')
     if st.button('清除本次结果'):
         st.session_state.pop('public_inventory_result', None)
         st.rerun()

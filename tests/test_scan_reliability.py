@@ -7,8 +7,11 @@ from contextlib import closing
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+from streamlit.testing.v1 import AppTest
+
 import market_alerts as alerts
 import market_scan as scan
+from inventory import record_purchase
 from steam_mcp import MCPError
 from test_trade_workflow import ITEM, candidate
 
@@ -42,11 +45,70 @@ class AlertReliabilityTests(unittest.TestCase):
 
     def test_upgrade_reaches_strong_alert_once_within_cooldown(self):
         self.assertTrue(self.record(63))
-        self.assertFalse(self.record(67))
+        self.assertTrue(self.record(67))
         self.assertTrue(self.record(75))
         self.assertFalse(self.record(75))
+        self.assertTrue(self.record(76, self.now + 60))
         rows = alerts.latest_alerts()
-        self.assertEqual([(row['state'], bool(row['is_current'])) for row in rows], [('pending', True), ('app', False)])
+        self.assertEqual([(row['state'], bool(row['is_current'])) for row in rows], [
+            ('app', True), ('pending', False), ('app', False), ('app', False),
+        ])
+
+    def test_overnight_buy_and_sell_are_visible_by_default_with_both_timestamps(self):
+        buy_at = self.now - 8 * 3600
+        sell_at = buy_at + 120
+        buy = dict(candidate('buy', 76), quote_at=buy_at - 30, population_at=buy_at - 300)
+        sell = dict(candidate('sell', 70), quote_at=sell_at - 20)
+        sell['metrics']['net_bid'] = 93.60
+        with self.connection:
+            self.assertTrue(alerts.record_buy_alert(self.connection, buy, buy_at))
+        with patch('inventory.time.time', return_value=buy_at - 600):
+            record_purchase(ITEM, '隔夜测试饰品', 'YOUPIN', 1)
+        self.assertTrue(alerts.notify_exit(sell, sell_at, push=False))
+        self.assertFalse(alerts.notify_exit(sell, sell_at + 30, push=False))
+        self.assertEqual([row['side'] for row in alerts.signal_history(since=self.now - 86400)], ['sell', 'buy'])
+        self.assertEqual([row['side'] for row in alerts.signal_history(side='buy')], ['buy'])
+
+        app = AppTest.from_string(
+            "from dashboard_view import show_alerts\nshow_alerts({'YOUPIN': '悠悠有品'})"
+        ).run()
+        self.assertFalse(app.exception)
+        self.assertEqual(app.radio(key='signal_direction').value, '全部信号')
+        captions = ' '.join(caption.value for caption in app.caption)
+        for stamp in (f'记录时间 {alerts.signal_time(buy_at)}', f'记录时间 {alerts.signal_time(sell_at)}',
+                      f'报价时间 {alerts.signal_time(buy_at - 30)}', f'报价时间 {alerts.signal_time(sell_at - 20)}'):
+            self.assertIn(stamp, captions)
+        self.assertEqual(captions.count('历史信号'), 2)
+        self.assertTrue(any('参考求购 ¥96.00' in block.value for block in app.markdown))
+
+    def test_sell_observations_are_saved_during_push_cooldown(self):
+        record_purchase(ITEM, '出手测试饰品', 'YOUPIN', 2)
+        first = dict(candidate('sell', 70), quote_at=self.now - 30)
+        first['metrics']['net_bid'] = 93.60
+        provider = Mock()
+        provider.post.return_value.status_code = 200
+        provider.post.return_value.json.return_value = {'code': 0}
+        self.assertTrue(alerts.notify_exit(first, self.now - 20, push=False))
+        self.assertTrue(alerts.notify_exit(first, self.now, api=provider))
+        self.assertTrue(alerts.notify_exit(dict(first, quote_at=self.now + 30), self.now + 60, api=provider))
+        provider.post.assert_called_once()
+        rows = alerts.signal_history(side='sell')
+        self.assertEqual([(r['created_at'], r['state']) for r in rows],
+                         [(self.now + 60, 'app'), (self.now - 20, 'sent')])
+
+    def test_regular_market_review_logs_sell_for_a_currently_held_exact_item(self):
+        record_purchase(ITEM, '出手测试饰品', 'YOUPIN', 2)
+        row = dict(candidate('sell', 70), quote_at=self.now, flags=[])
+        row['metrics']['net_bid'] = 93.6
+        with self.connection:
+            self.connection.execute(
+                'INSERT INTO market_items VALUES (?,?,?,?,?,?,?,?,?,?)',
+                (self.run_id, ITEM, row['label'], 'wait', self.now, row['buy'], 0, row['coverage'], 0, '{}'),
+            )
+        with patch('market_alerts.send_wechat') as send:
+            scan._commit_review(self.run_id, 'test-worker', ITEM, row)
+        send.assert_not_called()
+        self.assertEqual([(r['item'], r['quantity']) for r in alerts.signal_history(side='sell')], [(ITEM, 2)])
 
     def test_history_stays_visible_when_same_platform_revises_to_sell(self):
         self.record(76)

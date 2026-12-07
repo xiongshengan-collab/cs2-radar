@@ -32,7 +32,7 @@ from steam_open import (
     BATCH_INTERVAL, BATCH_SIZE, CATALOG_INTERVAL, SteamOpenError, batch_prices, catalog, client,
     item_klines, item_prices,
 )
-from steam_watch import next_position, sync_steam
+from steam_watch import monitored_positions, next_position, sync_steam
 from public_inventory import InventoryError
 from trade_plan import BUY_STRONG, trade_plan
 
@@ -259,6 +259,9 @@ def _refresh_priority_sales(platform):
             ).fetchall()
         if rows:
             refresh_sales([row['item'] for row in rows])
+        with closing(_connect()) as connection, connection:
+            connection.execute('BEGIN IMMEDIATE')
+            _record_buy_observations(connection, platform, time.time())
     except sqlite3.Error:
         logging.getLogger(__name__).warning('本次成交量采集暂无法访问数据库。')
 
@@ -838,7 +841,27 @@ def _pending_reviews(run_id, limit):
         ).fetchall()
 
 
+def _record_buy_observations(connection, platform, now, item=None):
+    observations = connection.execute(
+        """SELECT l.item,m.label,m.detail,r.fee,p.copies AS population,p.fetched_at AS population_at,
+                  s.fetched_at AS sales_at,s.versions AS sales_versions
+           FROM market_latest l JOIN market_items m ON m.run_id=l.run_id AND m.item=l.item
+           JOIN market_runs r ON r.id=m.run_id JOIN market_population p ON p.item=m.item
+           LEFT JOIN skinport_sales s ON s.item=m.item
+           WHERE l.platform=? AND m.quote_at BETWEEN ? AND ? AND (? IS NULL OR m.item=?)
+             AND (m.signal='buy' OR (m.signal='wait' AND json_extract(m.detail,'$.candidate')='buy'))""",
+        (platform, now - ACTION_QUOTE_AGE, now + 300, item, item),
+    ).fetchall()
+    for observation in observations:
+        fields = dict(observation)
+        result = json.loads(fields.pop('detail'))
+        check = volume_check(result.get('technical'), fields.pop('sales_at'),
+                             json.loads(fields.pop('sales_versions') or '[]'), now)
+        record_buy_alert(connection, {**result, **fields, 'platform': platform, 'volume_check': check}, now)
+
+
 def _commit_review(run_id, owner, item, result):
+    sell_platform = None
     with closing(_connect()) as connection, connection:
         saved = connection.execute(
             """UPDATE market_items SET signal=?, quote_at=?, buy=?, sell=?, coverage=?, risks=?, detail=?
@@ -854,21 +877,21 @@ def _commit_review(run_id, owner, item, result):
                 'UPDATE market_latest SET patterns=? WHERE run_id=? AND item=?',
                 (len(result.get('patterns', [])), run_id, item),
             )
-            if result['signal'] == 'buy' or result.get('candidate') == 'buy':
-                inputs = connection.execute(
-                    """SELECT r.platform,r.fee,m.label,p.copies AS population,p.fetched_at AS population_at,
-                              s.fetched_at AS sales_at,s.versions AS sales_versions
-                       FROM market_items m JOIN market_runs r ON r.id=m.run_id
-                       JOIN market_population p ON p.item=m.item
-                       LEFT JOIN skinport_sales s ON s.item=m.item
-                       WHERE r.id=? AND m.item=?""", (run_id, item),
-                ).fetchone()
-                if inputs is not None:
-                    fields = dict(inputs)
-                    now = time.time()
-                    check = volume_check(result.get('technical'), fields.pop('sales_at'),
-                                         json.loads(fields.pop('sales_versions') or '[]'), now)
-                    record_buy_alert(connection, dict(result, item=item, **fields, volume_check=check), now)
+            if result['signal'] in ('buy', 'sell') or result.get('candidate') == 'buy':
+                platform = connection.execute('SELECT platform FROM market_runs WHERE id=?', (run_id,)).fetchone()[0]
+                if result['signal'] == 'sell':
+                    sell_platform = platform
+                else:
+                    _record_buy_observations(connection, platform, time.time(), item)
+    if sell_platform:
+        try:
+            now = time.time()
+            if item in monitored_positions(now):
+                held_review = latest_result(sell_platform, item)
+                if held_review:
+                    notify_exit(dict(held_review, item=item, platform=sell_platform), now, push=False)
+        except sqlite3.Error:
+            logging.getLogger(__name__).warning('本次扫描的持仓出手记录暂无法写入，将在持仓复核时重试。')
 
 
 def _retry_batch(run_id, owner, message, delay):
