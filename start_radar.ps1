@@ -11,10 +11,18 @@ function Start-RadarWeb([string]$RadarAddress, [int]$RadarPort, [string]$RadarLo
     if (Get-NetTCPConnection -LocalAddress $RadarAddress -LocalPort $RadarPort -State Listen -ErrorAction SilentlyContinue) {
         return
     }
-    Start-Process -FilePath $RadarPython -WorkingDirectory $RadarRoot -WindowStyle Hidden -ArgumentList @(
-        '-m', 'streamlit', 'run', 'app.py', '--server.headless', 'true', '--server.runOnSave', 'true',
-        '--server.address', $RadarAddress, '--server.port', [string]$RadarPort
-    ) -RedirectStandardError (Join-Path $env:TEMP $RadarLogName)
+    $priorLogin = [Environment]::GetEnvironmentVariable('CS2_RADAR_DESKTOP_LOGIN', 'Process')
+    try {
+        $env:CS2_RADAR_DESKTOP_LOGIN = if ($RadarAddress -eq '127.0.0.1' -and $RadarPort -eq 8501) {
+            [Environment]::GetEnvironmentVariable('CS2_RADAR_DESKTOP_LOGIN', 'User')
+        } else { '0' }
+        Start-Process -FilePath $RadarPython -WorkingDirectory $RadarRoot -WindowStyle Hidden -ArgumentList @(
+            '-m', 'streamlit', 'run', 'app.py', '--server.headless', 'true', '--server.runOnSave', 'true',
+            '--server.address', $RadarAddress, '--server.port', [string]$RadarPort
+        ) -RedirectStandardError (Join-Path $env:TEMP $RadarLogName)
+    } finally {
+        [Environment]::SetEnvironmentVariable('CS2_RADAR_DESKTOP_LOGIN', $priorLogin, 'Process')
+    }
 }
 
 Start-RadarWeb '127.0.0.1' 8501 'cs2-radar-desktop.log'

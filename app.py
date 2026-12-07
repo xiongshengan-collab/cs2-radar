@@ -31,6 +31,16 @@ def setting(name):
     return str(value or os.getenv(name, ''))
 
 
+def desktop_auto_login():
+    if (os.name != 'nt' or os.getenv('CS2_RADAR_DESKTOP_LOGIN') != '1'
+            or st.get_option('server.address') != '127.0.0.1'
+            or st.get_option('server.port') != 8501):
+        return False
+    headers = st.context.headers
+    host = headers.get('Host')
+    return host in ('127.0.0.1:8501', 'localhost:8501') and headers.get('Origin') == f'http://{host}'
+
+
 def search_items(key, query, schemas=None):
     return extract(call(key, 'search_items', schemas=schemas, query=query))
 
@@ -296,7 +306,7 @@ key = setting('STEAMDT_API_KEY').strip()
 if not password:
     st.warning('请在 Streamlit Secrets 配置 APP_PASSWORD 和 STEAMDT_API_KEY。')
     st.stop()
-if not st.session_state.get('authenticated'):
+if not st.session_state.get('authenticated') and not desktop_auto_login():
     with st.form('login'):
         entered = st.text_input('私人访问密码', type='password')
         if st.form_submit_button('登录'):
