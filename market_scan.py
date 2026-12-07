@@ -199,7 +199,7 @@ def standings(run_id, signal, include_old=False, term='', min_buy=EARLY_BUY_MIN,
         'volatile': "MAX(ABS(COALESCE(json_extract(m.detail,'$.flow.24.price_pct'),0)), "
                     "ABS(COALESCE(json_extract(m.detail,'$.flow.1.price_pct'),0))) DESC",
         'patterns': """EXISTS (SELECT 1 FROM json_each(m.detail,'$.patterns') j
-                       WHERE json_extract(j.value,'$.confidence') IN ('book','confirmed')) DESC""",
+                       WHERE json_extract(j.value,'$.confidence') IN ('book','confirmed','neckline')) DESC""",
         'watch': "m.signal='wait' DESC, json_extract(m.detail, '$.metrics.modeled_edge') DESC",
     }.get(signal, 'risks DESC, MAX(COALESCE(buy,0), COALESCE(sell,0)) DESC')
     limit = '' if signal in ('buy', 'watch', 'wait') else 'LIMIT 100'

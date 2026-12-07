@@ -2,6 +2,7 @@ from statistics import median
 
 import pandas as pd
 
+from candle_patterns import additional_patterns
 from market_volume import buy_volume_points, early_volume_conflict
 from radar_core import MAX_EFFECTIVE_SPREAD, flow_changes, indicators
 
@@ -24,7 +25,11 @@ BUY_STRONG = 75
 EARLY_BUY_MIN = 42
 EARLY_BUY_MAX = 59.9
 EARLY_WEEK_MAX = 12
-BEHAVIOR_VERSION = 2
+BEHAVIOR_VERSION = 3
+CANDLE_PATTERN_DIRECTIONS = {
+    'morning_star': 1, 'evening_star': -1, 'bullish_engulfing': 1, 'bearish_engulfing': -1,
+    'inside_breakout': 1, 'inside_breakdown': -1, 'double_bottom': 1, 'double_top': -1,
+}
 BUY_MAX_ADJUSTMENT = 6
 ACTION_SCORE_MIN = 50
 ACTION_COVERAGE_MIN = 70
@@ -609,6 +614,10 @@ def market_patterns(result, technical):
     patterns = []
     candle_patterns = [pattern for period in TIMEFRAMES for identify in (_wick_behavior, _star_behavior)
                        if (pattern := identify(technical, period))]
+    for period, (label, _) in TIMEFRAMES.items():
+        data = technical.get(period, {})
+        if data.get('side') in ('buy', 'sell', 'neutral'):
+            candle_patterns.extend(additional_patterns(data.get('chart', []), period, label))
     flow = result.get('flow', {}) if result.get('signal') not in ('risk', 'unpriced') else {}
 
     def report(kind, label, explanation, **details):
@@ -702,17 +711,26 @@ def early_entry_limit(technical, metric):
 
 def _opposing_behavior(patterns, side):
     kinds = ('distribution', 'failed_breakout') if side == 'buy' else ('accumulation', 'shakeout')
-    confirmed_kinds = ('bull_trap', 'evening_star') if side == 'buy' else ('bear_trap', 'morning_star')
+    confirmed_kinds = (('bull_trap', 'evening_star', 'bearish_engulfing', 'double_top') if side == 'buy'
+                       else ('bear_trap', 'morning_star', 'bullish_engulfing', 'double_bottom'))
     return next((p for p in patterns if p['kind'] in kinds
-                 or (p['kind'] in confirmed_kinds and p.get('confidence') == 'confirmed')), None)
+                 or (p['kind'] in confirmed_kinds and p.get('confidence') in ('confirmed', 'neckline'))), None)
 
 
-def _star_grade(grade, pattern, side):
-    favorable = pattern['kind'] == ('morning_star' if side == 'buy' else 'evening_star')
-    score = max(0, min(3, grade['swing'] + (1 if favorable else -1)))
+def _pattern_adjustment(patterns, side):
+    directions = {CANDLE_PATTERN_DIRECTIONS[p['kind']] for p in patterns}
+    label = '、'.join(dict.fromkeys(p['label'] for p in patterns))
+    if len(directions) != 1:
+        return 0, f'{label}方向冲突'
+    return directions.pop() * (1 if side == 'buy' else -1), label
+
+
+def _pattern_grade(grade, patterns, side):
+    adjustment, label = _pattern_adjustment(patterns, side)
+    score = max(0, min(3, grade['swing'] + adjustment))
     brake = max(0, grade['momentum'] + score - 3) if grade['risk'] else 0
     change = score - grade['swing']
-    note = f'{pattern["label"]}调整形态分 {change:+d}'
+    note = f'{label}，形态分调整 {change:+d}'
     return dict(grade, swing=score, brake=brake, points=grade['trend'] + grade['momentum'] + score - brake,
                 swing_notes=grade['swing_notes'] + [note])
 
@@ -735,7 +753,10 @@ def with_volume_score(row, check, now):
 
 def confirm(result, technical, *, now=None):
     long, patterns = market_patterns(result, technical)
-    stars = {p['period']: p for p in patterns if p['kind'] in ('morning_star', 'evening_star')}
+    priced_patterns = {
+        period: [p for p in patterns if p.get('period') == period and p['kind'] in CANDLE_PATTERN_DIRECTIONS]
+        for period in TIMEFRAMES
+    }
     for period, (name, _) in TIMEFRAMES.items():
         rule = next(rule for rule in result['rules'] if rule['name'] == name)
         observed = technical[period]
@@ -745,15 +766,15 @@ def confirm(result, technical, *, now=None):
         grade = observed.get('grade')
         rule.pop('adjusted_grade', None)
         if grade and side in ('buy', 'sell'):
-            if period in stars:
-                grade = _star_grade(grade, stars[period], side)
+            if priced_patterns[period]:
+                grade = _pattern_grade(grade, priced_patterns[period], side)
                 rule['adjusted_grade'] = grade
             points = grade['points']
             evidence += (f'趋势结构 {grade["trend"]} 分，动能 {grade["momentum"]} 分，'
                          f'支撑压力 {grade["swing"]} 分。')
             if grade['brake']:
                 evidence += f'短期拉伸扣回 {grade["brake"]} 分。'
-            if period in stars:
+            if priced_patterns[period]:
                 evidence += f'{grade["swing_notes"][-1]}。'
         rule.update(side=side, evidence=evidence, points=points)
     candidate = result['candidate']
@@ -761,10 +782,10 @@ def confirm(result, technical, *, now=None):
     if early:
         week_rule = next(rule for rule in result['rules'] if rule['name'] == '周线')
         points, evidence = early
-        star = stars.get('week')
-        if star:
-            revised = min(EARLY_WEEK_MAX, points + 1) if star['kind'] == 'morning_star' else max(0, points - 1)
-            evidence += f'{star["label"]}调整企稳分 {revised - points:+.1f}。'
+        if priced_patterns['week']:
+            adjustment, label = _pattern_adjustment(priced_patterns['week'], 'buy')
+            revised = max(0, min(EARLY_WEEK_MAX, points + adjustment))
+            evidence += f'{label}，企稳分调整 {revised - points:+.1f}。'
             points = revised
         week_rule.update(side='buy', points=points, evidence=evidence)
     coverage, buy, sell = _totals(result['rules'])

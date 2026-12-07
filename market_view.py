@@ -13,7 +13,8 @@ from market_population import POPULATION_MAX, POPULATION_MIN, item_url
 from market_scan import inspect_item, pause_scan, progress, standings, start_scan, supply_observations
 from market_signals import (
     ACTION_COVERAGE_MIN, ACTION_MARGIN_MIN, ACTION_QUOTE_AGE, ACTION_SCORE_MIN,
-    BUY_SCORE_MIN, EARLY_BUY_MIN, SIGNALS, SUPPLY_STATES, SUPPLY_WINDOWS, TIMEFRAMES, candle_wicks, meets_action_score,
+    BUY_SCORE_MIN, CANDLE_PATTERN_DIRECTIONS, EARLY_BUY_MIN, SIGNALS, SUPPLY_STATES, SUPPLY_WINDOWS,
+    TIMEFRAMES, candle_wicks, meets_action_score,
     with_volume_score,
 )
 from market_volume import early_volume_conflict, volume_blocks
@@ -29,7 +30,8 @@ TREND_LABELS = {'buy': '偏强', 'sell': '偏弱', 'neutral': '方向未确认',
 BEHAVIOR_EVIDENCE = {
     'shape': '影线或价格形态', 'confirmed': '有下一根收盘验证',
     'book': '有 24 小时盘口变化', 'short_book': '有短时盘口变化',
-    'formation': '三根已收盘成形',
+    'formation': '已收盘成形', 'pending': '等待收盘确认', 'failed': '收盘未守住',
+    'range_exit': '收盘确认越界', 'neckline': '收盘确认越过颈线',
 }
 
 
@@ -94,10 +96,12 @@ def _technical_charts(technical, item, rules, patterns):
         for pattern in patterns:
             if pattern.get('period') != period or not pattern.get('at') or not pattern.get('price'):
                 continue
-            upper = pattern['kind'] in ('bull_trap', 'upper_rejection', 'evening_star')
+            upper = (CANDLE_PATTERN_DIRECTIONS.get(pattern['kind']) == -1
+                     or pattern['kind'] in ('bull_trap', 'upper_rejection', 'double_top_setup'))
+            neutral = pattern.get('confidence') in ('pending', 'failed')
             marked = pd.Timestamp(pattern['at'], unit='s', tz='UTC').tz_convert('Asia/Shanghai').tz_localize(None)
             chart.add_scatter(x=[marked], y=[pattern['price']], mode='markers', name=pattern['label'],
-                              marker={'size': 11, 'symbol': 'triangle-down' if upper else 'triangle-up'},
+                              marker={'size': 11, 'symbol': 'diamond' if neutral else 'triangle-down' if upper else 'triangle-up'},
                               text=[pattern['evidence']], hoverinfo='text')
         chart.update_layout(xaxis_title='北京时间', xaxis_rangeslider_visible=False, height=340)
         st.plotly_chart(chart, key=f'market_{period}_{item}')
@@ -207,6 +211,9 @@ def _behavior_board(run_id, detail_key):
         '诱多与冲高回落': ('bull_trap', 'failed_breakout', 'distribution'),
         '诱空与下探收回': ('bear_trap', 'shakeout'), '影线试探': ('upper_rejection', 'lower_rejection'),
         '启明星与黄昏星': ('morning_star', 'evening_star'),
+        '看涨与看跌吞没': ('bullish_engulfing', 'bearish_engulfing'),
+        '内包整理与突破': ('inside_setup', 'inside_breakout', 'inside_breakdown', 'inside_failed'),
+        '双底与双顶': ('double_bottom_setup', 'double_top_setup', 'double_bottom', 'double_top'),
     }
     selection = st.selectbox('看哪类盘面', list(choices), key='market_behavior_kind')
     kinds = choices[selection]
@@ -219,7 +226,7 @@ def _behavior_board(run_id, detail_key):
     st.dataframe([{
         '饰品': row['label'], '周期': TIMEFRAMES.get(pattern.get('period'), ('盘口',))[0],
         '观察': pattern['label'], '证据级别': BEHAVIOR_EVIDENCE.get(pattern.get('confidence'), '盘口线索'),
-        '触发依据': pattern['evidence'], '报价时间': _local_time(row['quote_at']),
+        '触发依据': pattern['evidence'], '复核价位': pattern.get('invalidation'), '报价时间': _local_time(row['quote_at']),
     } for row in rows for pattern in row['patterns'] if not kinds or pattern['kind'] in kinds], hide_index=True)
     labels = {row['item']: row['label'] for row in rows}
     item = st.selectbox('查看盘面详情', labels, index=None, format_func=labels.get, key=f'{detail_key}_behavior_item')
@@ -316,6 +323,8 @@ def _reason_card(row, current_run, key, position):
         st.caption('长线判断需要至少 26 根连续、可确认的周线。')
     for pattern in row.get('patterns', []):
         st.info(f'{pattern["label"]} · {pattern["evidence"]}')
+        if pattern.get('invalidation'):
+            st.caption(pattern['invalidation'])
     if row.get('patterns'):
         st.caption('盘面迹象来自报价、挂单快照和 K 线，无法确认交易者身份或操作意图。')
     technical = row.get('technical')
