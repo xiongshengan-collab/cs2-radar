@@ -1,0 +1,186 @@
+import os
+import re
+import sqlite3
+import time
+import tomllib
+from contextlib import closing
+from datetime import datetime
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import httpx
+
+from market_population import POPULATION_MAX, POPULATION_MIN, POPULATION_TTL
+from market_signals import ACTION_QUOTE_AGE
+from radar_core import db
+from trade_plan import BUY_STRONG, trade_plan
+
+COOLDOWN = 12 * 3600
+PUSH_DAILY_LIMIT = 5
+RECHECK_INTERVAL = 120
+
+# An alert describes one observed price and score. A newer observation of the
+# same item can have a different entry limit even before the old price expires.
+LIVE_OBSERVATION = """
+    FROM market_latest l JOIN market_items m ON m.run_id=l.run_id AND m.item=l.item
+    JOIN market_population p ON p.item=l.item
+    WHERE l.platform=a.platform AND l.item=a.item AND m.signal='buy'
+    AND m.quote_at=a.quote_at AND m.buy=a.score AND a.state NOT IN ('changed','expired')
+    AND a.quote_at BETWEEN :quote_after AND :quote_before
+    AND p.fetched_at BETWEEN :population_after AND :now
+    AND p.copies BETWEEN :minimum AND :maximum
+"""
+
+
+def _bounds(now):
+    return {'now': now, 'quote_after': now - ACTION_QUOTE_AGE, 'quote_before': now + 300,
+            'population_after': now - POPULATION_TTL, 'minimum': POPULATION_MIN, 'maximum': POPULATION_MAX}
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS market_alerts (
+    id INTEGER PRIMARY KEY, platform TEXT NOT NULL, item TEXT NOT NULL, label TEXT NOT NULL,
+    score REAL NOT NULL, quote_at INTEGER NOT NULL, created_at INTEGER NOT NULL,
+    max_price TEXT NOT NULL, target TEXT NOT NULL, reason TEXT NOT NULL,
+    state TEXT NOT NULL, push_attempt_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS market_alert_items ON market_alerts(platform,item,created_at);
+"""
+
+
+def _db():
+    connection = db()
+    connection.row_factory = sqlite3.Row
+    try:
+        connection.executescript(SCHEMA)
+    except sqlite3.Error:
+        connection.close()
+        raise
+    return connection
+
+
+def push_key():
+    value = os.getenv('SERVERCHAN_SENDKEY', '').strip()
+    if not value:
+        try:
+            with Path('.streamlit/secrets.toml').open('rb') as config:
+                value = str(tomllib.load(config).get('SERVERCHAN_SENDKEY', '')).strip()
+        except (OSError, ValueError):
+            return ''
+    return value if re.fullmatch(r'SCT[A-Za-z0-9_-]{8,150}', value) else ''
+
+
+def record_buy_alert(connection, row, now):
+    if row['signal'] != 'buy':
+        return False
+    plan = trade_plan(row, now)
+    if not plan['ready']:
+        return False
+    recent_score = connection.execute(
+        'SELECT MAX(score) FROM market_alerts WHERE platform=? AND item=? AND created_at>=?',
+        (row['platform'], row['item'], now - COOLDOWN),
+    ).fetchone()[0]
+    if recent_score is not None and (row['buy'] < BUY_STRONG or recent_score >= BUY_STRONG):
+        return False
+    connection.execute(
+        """INSERT INTO market_alerts(platform,item,label,score,quote_at,created_at,max_price,target,reason,state)
+           VALUES (?,?,?,?,?,?,?,?,?,?)""",
+        (row['platform'], row['item'], row['label'], row['buy'], row['quote_at'], int(now),
+         str(plan['price']), str(plan['target']), row['reason'], 'pending' if row['buy'] >= BUY_STRONG else 'app'),
+    )
+    return True
+
+
+def latest_alerts():
+    with closing(_db()) as connection:
+        if not connection.execute('SELECT 1 FROM market_alerts LIMIT 1').fetchone():
+            return []
+        return [dict(row) for row in connection.execute(
+            f'SELECT a.*, EXISTS(SELECT 1 {LIVE_OBSERVATION}) AS is_current '
+            'FROM market_alerts a ORDER BY a.id DESC LIMIT 30', _bounds(time.time()),
+        )]
+
+
+def _claim(now):
+    today = datetime.fromtimestamp(now, ZoneInfo('Asia/Shanghai')).replace(hour=0, minute=0, second=0, microsecond=0)
+    with closing(_db()) as connection, connection:
+        connection.execute('BEGIN IMMEDIATE')
+        connection.execute(
+            "UPDATE market_alerts SET state='uncertain' WHERE state='sending' AND push_attempt_at<?",
+            (now - ACTION_QUOTE_AGE,),
+        )
+        connection.execute(
+            "UPDATE market_alerts SET state='expired' WHERE state='pending' AND quote_at<?",
+            (now - ACTION_QUOTE_AGE,),
+        )
+        attempts = connection.execute(
+            "SELECT COUNT(*) FROM market_alerts WHERE push_attempt_at>=? AND state IN ('sent','sending','failed','uncertain')",
+            (today.timestamp(),),
+        ).fetchone()[0]
+        if attempts >= PUSH_DAILY_LIMIT:
+            return None
+        alert = connection.execute(
+            f"""SELECT a.*,r.id AS run_id,r.fee,p.copies AS population,p.fetched_at AS population_at
+                FROM market_alerts a JOIN market_latest l ON l.platform=a.platform AND l.item=a.item
+                JOIN market_runs r ON r.id=l.run_id JOIN market_population p ON p.item=a.item
+                WHERE a.state='pending' AND a.score>=:strong
+                AND (a.push_attempt_at IS NULL OR a.push_attempt_at<=:retry_before)
+                AND EXISTS(SELECT 1 {LIVE_OBSERVATION})
+                ORDER BY a.score DESC,a.id LIMIT 1""",
+            dict(_bounds(now), strong=BUY_STRONG, retry_before=now - RECHECK_INTERVAL),
+        ).fetchone()
+        if alert is not None:
+            connection.execute(
+                "UPDATE market_alerts SET state='sending',push_attempt_at=? WHERE id=?", (int(now), alert['id']),
+            )
+        return alert
+
+
+def deliver_next(now=None, *, api=None, recheck):
+    key = push_key()
+    if not key:
+        return
+    alert = _claim(time.time() if now is None else now)
+    if alert is None:
+        return
+    try:
+        checked = recheck(alert)
+    except sqlite3.Error:
+        checked = None
+    checked_at = time.time() if now is None else now
+    with closing(_db()) as connection, connection:
+        if checked is None:
+            # The provider was unavailable. Retry while the original signal is fresh.
+            connection.execute("UPDATE market_alerts SET state='pending' WHERE id=?", (alert['id'],))
+            return
+        is_live = connection.execute(
+            f'SELECT EXISTS(SELECT 1 {LIVE_OBSERVATION}) FROM market_alerts a WHERE a.id=:id',
+            dict(_bounds(checked_at), id=alert['id']),
+        ).fetchone()[0]
+        if not checked or not is_live:
+            state = 'expired' if checked_at - alert['quote_at'] > ACTION_QUOTE_AGE else 'changed'
+            connection.execute(
+                "UPDATE market_alerts SET state=?,push_attempt_at=NULL WHERE id=?", (state, alert['id']),
+            )
+            return
+    details = checked if isinstance(checked, dict) else alert
+    title = f'CS2 买入提醒 {details["score"]:.1f} 分'
+    message = (f'{alert["label"]}\n\n{alert["item"]}\n\n'
+               f'复核后的每件限价 ¥{details["max_price"]}，扣费目标挂牌 ¥{details["target"]}。'
+               f'先看雷达里的最新盘口与预算，首笔以 1 件试单做复核。\n\n{details["reason"]}')
+    state = 'failed'
+    try:
+        post = api.post if api else httpx.post
+        response = post(
+            f'https://sctapi.ftqq.com/{key}.send', data={'title': title, 'desp': message},
+            timeout=7, follow_redirects=False,
+        )
+        if response.status_code == 200:
+            body = response.json()
+            if isinstance(body, dict) and body.get('code') == 0:
+                state = 'sent'
+    except httpx.RequestError:
+        state = 'uncertain'
+    except ValueError:
+        pass
+    with closing(_db()) as connection, connection:
+        connection.execute('UPDATE market_alerts SET state=? WHERE id=?', (state, alert['id']))

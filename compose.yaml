@@ -1,0 +1,36 @@
+name: cs2-radar
+
+x-radar: &radar
+  image: cs2-radar:local
+  build: .
+  restart: unless-stopped
+  init: true
+  environment:
+    RADAR_DB: /data/radar.sqlite3
+    RADAR_EXTERNAL_SCANNER: "1"
+  volumes:
+    - radar-data:/data
+    - type: bind
+      source: ${RADAR_SECRETS_FILE:-/etc/cs2-radar/secrets.toml}
+      target: /app/.streamlit/secrets.toml
+      read_only: true
+      bind:
+        create_host_path: false
+
+services:
+  web:
+    <<: *radar
+    ports:
+      - "127.0.0.1:8501:8501"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8501/_stcore/health',timeout=3).close()"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+  scanner:
+    <<: *radar
+    command: ["python", "cloud_worker.py"]
+
+volumes:
+  radar-data:

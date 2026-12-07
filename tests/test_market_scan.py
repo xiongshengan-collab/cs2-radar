@@ -1,0 +1,202 @@
+import os
+import tempfile
+import time
+import unittest
+from contextlib import closing
+from pathlib import Path
+from unittest.mock import patch
+
+import pandas as pd
+
+import market_scan as scan
+from market_signals import BUY_SCORE_MIN, WEIGHTS, assess, confirm, market_patterns, reclassify_risk, trend
+from radar_core import candles, quotes
+
+NOW = pd.Timestamp('2026-12-07 16:00:00', tz='Asia/Shanghai').timestamp()
+
+
+def quote(platform, ask, supply, demand, bid):
+    return {
+        'platform': platform, 'sellPrice': ask, 'sellCount': supply,
+        'biddingPrice': bid, 'biddingCount': demand, 'updateTime': int(NOW),
+    }
+
+
+def book(ask=95, demand=30, bid=93):
+    return [
+        quote('YOUPIN', ask, 20, demand, bid),
+        quote('BUFF', 100, 20, 18, 97),
+        quote('C5', 100, 18, 19, 97),
+    ]
+
+
+def technical_points(days, rising, end):
+    return candles({'points': [
+        {'timestamp': int((end - pd.Timedelta(days=days * (31 - i))).timestamp()),
+         'open': price, 'close': price, 'high': price + 1, 'low': price - 1}
+        for i, price in enumerate(100 + (i if rising else -i) for i in range(32))
+    ]})
+
+
+class MarketSignalTests(unittest.TestCase):
+    def test_buy_needs_daily_and_weekly_confirmation(self):
+        reviewed = assess(quotes(book(ask=88, demand=60, bid=87), now=NOW), 'YOUPIN', pd.DataFrame(), .025)
+        self.assertEqual(sum(WEIGHTS.values()), 100)
+        self.assertEqual((reviewed['signal'], reviewed['buy'], reviewed['coverage']), ('review', 30, 30))
+        self.assertEqual(reviewed['metrics']['raw_demand'], 60)
+
+        end = pd.Timestamp('2026-12-06', tz='Asia/Shanghai')
+        daily = trend(technical_points(1, True, end), 'day', NOW)
+        weekly = trend(technical_points(7, True, end), 'week', NOW)
+        self.assertEqual(weekly['chart'][-1]['t'], int((end - pd.Timedelta(days=7)).timestamp()))
+        self.assertEqual(confirm(reviewed, {'day': daily, 'week': weekly})['signal'], 'buy')
+        self.assertGreaterEqual(reviewed['buy'], BUY_SCORE_MIN)
+        self.assertLess(reviewed['buy'], 70)
+        self.assertGreater(reviewed['long']['score'], 60)
+
+        opposing = trend(technical_points(7, False, end), 'week', NOW)
+        self.assertEqual(confirm(reviewed, {'day': daily, 'week': opposing})['signal'], 'wait')
+
+    def test_sell_still_needs_both_periods_and_insufficient_data_can_block_it(self):
+        reviewed = assess(quotes(book(ask=110, demand=5, bid=108), now=NOW), 'YOUPIN', pd.DataFrame(), .025)
+        self.assertEqual(reviewed['candidate'], 'sell')
+        end = pd.Timestamp('2026-12-06', tz='Asia/Shanghai')
+        daily = trend(technical_points(1, False, end), 'day', NOW)
+        weekly_frame = technical_points(7, False, end)
+        short_weekly = trend(weekly_frame.tail(10), 'week', NOW)
+        self.assertEqual(confirm(reviewed, {'day': daily, 'week': short_weekly})['signal'], 'wait')
+        weekly = trend(weekly_frame, 'week', NOW)
+        self.assertEqual(confirm(reviewed, {'day': daily, 'week': weekly})['signal'], 'sell')
+        self.assertIn('已持有', reviewed['reason'])
+
+    def test_risk_does_not_discard_reported_counts_or_trigger_a_buy(self):
+        risk = assess(quotes(book(ask=95, demand=30, bid=99), now=NOW), 'YOUPIN', pd.DataFrame(), .025)
+        self.assertEqual(risk['signal'], 'risk')
+        self.assertEqual(risk['metrics']['raw_demand'], 30)
+        self.assertIsNone(risk['metrics']['bid'])
+        unknown = assess(quotes([quote('YOUPIN', 0, 0, None, 0)], now=NOW), 'YOUPIN', pd.DataFrame(), .025)
+        self.assertEqual(unknown['signal'], 'unpriced')
+        self.assertEqual(unknown['metrics']['raw_supply'], 0)
+        self.assertIsNone(unknown['metrics']['raw_demand'])
+        self.assertIsNone(unknown['buy'])
+
+    def test_pattern_needs_both_order_sides_and_price_context(self):
+        history = {'24': {'supply_pct': -22, 'demand_pct': 24, 'price_pct': 1,
+                          'supply': -10, 'demand': 10, 'elapsed_hours': 24.1}}
+        day = {'side': 'neutral', 'chart': [{'o': 100, 'l': 98, 'h': 103, 'c': 101}] * 11}
+        week = {'long': {'score': 53, 'position': 22}}
+        _, patterns = market_patterns({'flow': history}, {'day': day, 'week': week})
+        self.assertEqual([pattern['kind'] for pattern in patterns], ['accumulation'])
+        history['24'].pop('demand_pct')
+        self.assertEqual(market_patterns({'flow': history}, {'day': day, 'week': week})[1], [])
+        day['chart'][-1] = {'o': 100, 'l': 92, 'h': 105, 'c': 101}
+        week['long']['score'] = 60
+        self.assertEqual(market_patterns({'flow': history}, {'day': day, 'week': week})[1][0]['kind'], 'shakeout')
+
+    def test_liquidity_and_reference_noise_do_not_become_anomalies(self):
+        illiquid = assess(quotes(book(ask=100, demand=2, bid=80), now=NOW), 'YOUPIN', pd.DataFrame(), .025)
+        self.assertEqual(illiquid['signal'], 'liquidity')
+        self.assertFalse(illiquid['flags'])
+        self.assertGreaterEqual(len(illiquid['notes']), 2)
+        disagreement = [quote('YOUPIN', 100, 20, 24, 98),
+                        quote('BUFF', 111, 20, 18, 104), quote('C5', 93, 18, 19, 90)]
+        result = assess(quotes(disagreement, now=NOW), 'YOUPIN', pd.DataFrame(), .025)
+        self.assertEqual(result['signal'], 'wait')
+        self.assertIn('分歧', result['notes'][0] if result['notes'] else '')
+        self.assertIsNone(result['metrics']['reference'])
+        prior = {'signal': 'risk', 'flags': ['买卖价差 20.0%，退出成本较高。']}
+        self.assertTrue(reclassify_risk(prior))
+        self.assertEqual(prior['signal'], 'liquidity')
+        self.assertFalse(reclassify_risk(prior))
+
+
+class MarketQueueTests(unittest.TestCase):
+    def test_best_wear_resumes_mid_fallback_and_keeps_rate_limit(self):
+        first = 'AK-47 | A (Factory New)'
+        lower = 'AK-47 | A (Minimal Wear)'
+        second = 'AK-47 | B (Field-Tested)'
+        second_lower = 'AK-47 | B (Battle-Scarred)'
+        third = 'StatTrak™ AK-47 | A (Minimal Wear)'
+        items = {lower: '甲略磨', first: '甲崭新', second: '乙久经', second_lower: '乙战痕', third: '暗金甲', 'Case': '箱子'}
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {
+            'RADAR_DB': str(Path(tmp) / 'scan.sqlite3'),
+        }), patch.object(scan, 'BATCH_SIZE', 2), patch.object(
+            scan, 'catalog', return_value=items,
+        ) as fetch:
+            self.assertEqual(list(scan.wear_groups(items.items())), ['AK-47 | A', 'AK-47 | B', 'StatTrak™ AK-47 | A'])
+            run_id, owner = scan._claim_run('YOUPIN', .025)
+            scan._queue(None, run_id, owner)
+            scan.cache_population({item: 25_000 for item in items})
+            run, names, _ = scan._reserve_batch(run_id, owner)
+            self.assertEqual(names, [first, second])
+            # FN exists on BUFF, but only the selected platform controls fallback.
+            results, snapshots = scan._evaluate_batch(run, names, {first: book()[1:], second: book()}, NOW)
+            scan._commit_batch(run_id, owner, results, snapshots)
+            self.assertEqual(scan.progress('YOUPIN')['processed'], 1)
+            self.assertEqual(scan.progress('YOUPIN')['checked'], 2)
+            self.assertGreater(scan._reserve_batch(run_id, owner)[2], 0)
+            scan.pause_scan(run_id)
+            scan._reserve_batch(run_id, owner)
+            self.assertEqual(scan.progress('YOUPIN')['state'], 'paused')
+            resumed, next_owner = scan._claim_run('YOUPIN', .05)
+            self.assertEqual(resumed, run_id)
+            scan._queue(None, resumed, next_owner)
+            fetch.assert_called_once()
+            with closing(scan._connect()) as connection, connection:
+                connection.execute("UPDATE market_timing SET ready_at=? WHERE name='batch'", (time.time() - 1,))
+                self.assertEqual(connection.execute(
+                    'SELECT platform,supply,demand FROM snapshots WHERE item=?', (second,)
+                ).fetchone()[:], ('YOUPIN', 20, 30))
+            run, names, _ = scan._reserve_batch(resumed, next_owner)
+            self.assertEqual(run['fee'], .025)
+            self.assertEqual(names, [lower, third])
+            results, snapshots = scan._evaluate_batch(run, names, {lower: book(bid=99)}, NOW)
+            scan._commit_batch(run_id, next_owner, results, snapshots)
+            self.assertEqual(scan.progress('YOUPIN')['processed'], 3)
+            self.assertEqual(scan.standings(run_id, 'unpriced')[0]['item'], third)
+            risk = scan.standings(run_id, 'risk', include_old=True)[0]
+            self.assertEqual((risk['item'], risk['first_wear'], risk['wear_attempts']), (lower, '崭新出厂', 2))
+
+    def test_population_filters_before_quote_and_checks_best_qualifying_wear(self):
+        first = 'AK-47 | A (Factory New)'
+        lower = 'AK-47 | A (Minimal Wear)'
+        upper = 'AK-47 | B (Factory New)'
+        outside = 'AK-47 | C (Factory New)'
+        unknown = 'AK-47 | D (Factory New)'
+        pending = 'AK-47 | E (Factory New)'
+        items = {name: name for name in (first, lower, upper, outside, unknown, pending)}
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {
+            'RADAR_DB': str(Path(tmp) / 'scan.sqlite3'),
+        }), patch.object(scan, 'BATCH_SIZE', 2), patch.object(scan, 'catalog', return_value=items):
+            run_id, owner = scan._claim_run('YOUPIN', .025)
+            scan._queue(None, run_id, owner)
+            self.assertEqual(scan._reserve_batch(run_id, owner)[1], [])
+            scan.cache_population({first: 9_999, lower: 10_000, upper: 100_000, outside: 100_001, unknown: None})
+            run, names, _ = scan._reserve_batch(run_id, owner)
+            self.assertEqual(names, [lower, upper])
+            results, snapshots = scan._evaluate_batch(run, names, {name: book() for name in names}, time.time())
+            scan._commit_batch(run_id, owner, results, snapshots)
+            progress = scan.progress('YOUPIN')
+            self.assertEqual((progress['processed'], progress['skipped'], progress['unknown']), (4, 1, 1))
+            self.assertEqual(scan._pending_population(run_id), pending)
+            self.assertEqual({row['population'] for row in scan.standings(run_id, 'all', include_old=True)}, {10_000, 100_000})
+
+    def test_continuous_scan_advances_to_next_round_until_paused(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {
+            'RADAR_DB': str(Path(tmp) / 'scan.sqlite3'),
+        }):
+            run_id, owner = scan._claim_run('YOUPIN', .025)
+            calls = []
+
+            def run_round(key, current_id, current_owner):
+                calls.append(current_id)
+                if len(calls) == 1:
+                    scan._finish(current_id, current_owner, 'done')
+                else:
+                    scan.pause_scan(current_id)
+                    scan._reserve_batch(current_id, current_owner)
+
+            with patch.object(scan, '_run', side_effect=run_round):
+                scan._watch('test', run_id, owner)
+            self.assertEqual(calls, [run_id, run_id + 1])
+            self.assertEqual(scan.progress('YOUPIN')['state'], 'paused')

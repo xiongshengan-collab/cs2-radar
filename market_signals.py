@@ -1,0 +1,425 @@
+from statistics import median
+
+import pandas as pd
+
+from radar_core import flow_changes
+
+REFERENCE_PLATFORMS = ('BUFF', 'YOUPIN', 'C5')
+SIGNALS = {
+    'buy': '买入观察', 'sell': '出手观察', 'risk': '异常复核',
+    'liquidity': '流动性不足', 'incomplete': '求购数据不足',
+    'wait': '继续观察', 'review': '待日周线复核', 'unpriced': '报价不足',
+}
+WEIGHTS = {
+    '同款参考价': 18, '求购与在售': 12, '24 小时价格': 12,
+    '1 小时价格': 6, '在售量变化': 6, '求购量变化': 6, '日线': 20, '周线': 20,
+}
+TIMEFRAMES = {'day': ('日线', 1), 'week': ('周线', 7)}
+MIN_STOCK = 5
+MAX_REFERENCE_DRIFT = 12
+ACTION_QUOTE_AGE = 1800
+BUY_SCORE_MIN = 60
+ACTION_SCORE_MIN = 50
+ACTION_COVERAGE_MIN = 70
+ACTION_MARGIN_MIN = 10
+
+
+def _points(weight, strength, threshold, full, floor=.5):
+    fraction = max(0., min(1., (strength - threshold) / (full - threshold)))
+    return round(weight * (floor + (1 - floor) * fraction), 1)
+
+
+def _reference(frame, current):
+    if current.platform not in REFERENCE_PLATFORMS:
+        return None, []
+    peers = frame.loc[
+        frame.platform.isin(REFERENCE_PLATFORMS)
+        & (frame.platform != current.platform)
+        & frame.valid
+        & (frame.sellCount >= MIN_STOCK)
+        & ((frame.updateTime - current.updateTime).abs() <= 1800)
+    ]
+    if len(peers) < 2:
+        return None, []
+    return median(peers.sellPrice), list(zip(peers.platform, peers.sellPrice))
+
+
+def assess(frame, platform, history_frame, fee):
+    flags, liquidity, notes, rules = [], [], [], []
+
+    def check(name, side, evidence, strength=0., threshold=0., full=1.):
+        weight = WEIGHTS[name]
+        points = _points(weight, strength, threshold, full) if side in ('buy', 'sell') else 0.
+        rules.append({'name': name, 'weight': weight, 'side': side, 'points': points, 'evidence': evidence})
+
+    def unavailable(name, reason):
+        check(name, 'missing', reason)
+
+    current_rows = frame.loc[frame.platform == platform]
+    current = None if current_rows.empty else current_rows.iloc[0]
+    raw = {
+        'raw_supply': int(current.sellCount) if current is not None and pd.notna(current.sellCount) else None,
+        'raw_demand': int(current.biddingCount) if current is not None and pd.notna(current.biddingCount) else None,
+        'source_time': int(current.updateTime) if current is not None and pd.notna(current.updateTime) else None,
+    }
+    if current is None or not current.valid or current.sellCount == 0:
+        if current is None:
+            reason = '所选平台没有返回报价。'
+        elif not current.valid:
+            reason = f'所选平台报价无效。{current.status}。'
+        else:
+            reason = '所选平台返回的在售量为 0。'
+        return {
+            'signal': 'unpriced', 'buy': None, 'sell': None, 'coverage': 0, 'quote_at': None,
+            'reason': reason, 'flags': [], 'rules': [], 'metrics': raw,
+        }
+
+    ask = float(current.sellPrice)
+    supply = int(current.sellCount)
+    demand = int(current.biddingCount) if current.bid_valid else None
+    bid = float(current.biddingPrice) if demand else None
+    spread = float(current.spread) if bid is not None else None
+    net_bid = bid * (1 - fee) if bid is not None else None
+    net_gap = (1 - net_bid / ask) * 100 if net_bid is not None else None
+    ratio = demand / supply if demand is not None else None
+
+    if supply < MIN_STOCK:
+        liquidity.append(f'仅 {supply} 件在售，最低挂单容易被单笔报价改变。')
+    if not current.bid_valid:
+        reported_bid = current.biddingPrice
+        has_reported_bid = pd.notna(reported_bid) and (raw['raw_demand'] or 0) > 0
+        if has_reported_bid and reported_bid > ask:
+            flags.append(f'求购价 {reported_bid:,.2f} 高于在售价 {ask:,.2f}，需要核对挂单条件。')
+        elif has_reported_bid and 0 < reported_bid < .5 * ask:
+            liquidity.append(f'接口求购价 {reported_bid:,.2f} 低于在售价一半，退出成本较高。')
+        else:
+            notes.append('求购价格与数量缺少可相互验证的记录。')
+    elif demand < MIN_STOCK:
+        liquidity.append(f'仅 {demand} 件有效求购，退出依赖少量挂单。')
+    if spread is not None and (spread >= 12 or net_gap >= 15):
+        liquidity.append(f'买卖价差 {spread:.1f}%，按设置费率估算，买入后按求购价卖出的差额为 {net_gap:.1f}%。')
+
+    ref, peers = _reference(frame, current)
+    enough_ref = ref is not None
+    if enough_ref and (max(p for _, p in peers) - min(p for _, p in peers)) / ref * 100 > MAX_REFERENCE_DRIFT:
+        notes.append('其他有效平台报价相差超过 12%，参考价有分歧，本项暂停计分。')
+        enough_ref = False
+    buy_ceiling = modeled_edge = None
+    if enough_ref:
+        deviation = (ask / ref - 1) * 100
+        modeled_edge = (ref * (1 - fee) / ask - 1) * 100
+        buy_ceiling = min(.96 * ref, ref * (1 - fee) / 1.02)
+        if abs(deviation) >= 20:
+            flags.append(f'在售价较同款参考中位价偏离 {deviation:+.1f}%，需要复核挂单。')
+            side = 'neutral'
+        elif ask <= buy_ceiling:
+            side = 'buy'
+        else:
+            side = 'sell' if deviation >= 5 else 'neutral'
+        evidence = (
+            f'在售价 {ask:,.2f}，较另外 {len(peers)} 个平台中位价 {ref:,.2f} 偏离 {deviation:+.1f}%。'
+            f'假设未来能按参考价卖出，扣费后相对当前在售价为 {modeled_edge:+.1f}%。'
+        )
+        if side == 'buy':
+            check('同款参考价', side, evidence, modeled_edge, 2, 10)
+        else:
+            check('同款参考价', side, evidence, deviation, 5, 15)
+    else:
+        unavailable('同款参考价', '需要 BUFF、悠悠有品、C5 中另外两家的同款有效报价，更新时间差不超过 30 分钟。')
+
+    if ratio is None:
+        unavailable('求购与在售', '所选平台缺少可用求购数据。')
+    else:
+        side = 'buy' if ratio >= 1.2 and demand >= MIN_STOCK else 'neutral'
+        if ratio <= 0.25 and supply >= MIN_STOCK:
+            side = 'sell'
+        evidence = f'求购 {demand} 件，在售 {supply} 件，求购量为在售量的 {ratio:.2f} 倍。'
+        if side == 'buy':
+            check('求购与在售', side, evidence, ratio, 1.2, 3)
+        else:
+            check('求购与在售', side, evidence, .25 - ratio, 0, .20)
+
+    changes = flow_changes(history_frame, current)
+    for hour, threshold, extreme in ((24, 4, 20), (1, 2, 8)):
+        change = changes.get(hour, {})
+        pct = change.get('price_pct')
+        rule = f'{hour} 小时价格'
+        if pct is None:
+            unavailable(rule, '缺少该平台对应时间窗口的历史快照。')
+        else:
+            if abs(pct) >= extreme:
+                flags.append(f'在售价约 {change["elapsed_hours"]:.1f} 小时内变化 {pct:+.1f}%，波动过大。')
+            if '价格与在售量同向变化' in change['alerts']:
+                notes.append(f'约 {change["elapsed_hours"]:.1f} 小时内价格和在售量同向变化，留意后续供需。')
+            side = 'buy' if pct >= threshold else 'sell' if pct <= -threshold else 'neutral'
+            check(rule, side, f'同平台在售价约 {change["elapsed_hours"]:.1f} 小时内变化 {pct:+.1f}%。',
+                  abs(pct), threshold, extreme)
+
+    for field, label in (('supply', '在售量'), ('demand', '求购量')):
+        rule = label + '变化'
+        pct_field = f'{field}_pct'
+        change = next((changes[h] for h in (1, 24) if changes.get(h, {}).get(pct_field) is not None), None)
+        if change is None:
+            unavailable(rule, '需要同平台的有效历史挂单量，且历史基数大于 0，才能计算变化幅度。')
+            continue
+        amount, pct = change[field], change[pct_field]
+        side = 'neutral'
+        if abs(amount) >= MIN_STOCK and abs(pct) >= 20:
+            favorable = amount < 0 if field == 'supply' else amount > 0
+            side = 'buy' if favorable else 'sell'
+        check(rule, side, f'同平台{label}约 {change["elapsed_hours"]:.1f} 小时内变化 {amount:+.0f} 件（{pct:+.1f}%）。',
+              abs(pct), 20, 60)
+
+    coverage, buy, sell = _totals(rules)
+    leading = 'buy' if buy > sell else 'sell'
+    # Direction needs evidence beyond the order book (a reference price or price history).
+    price_basis = any(
+        rule['side'] == leading for rule in rules
+        if rule['name'] in ('同款参考价', '24 小时价格', '1 小时价格')
+    )
+    directional = coverage >= 30 and max(buy, sell) >= 18 and abs(buy - sell) >= 8 and price_basis
+    buy_price_ok = buy_ceiling is not None and ask <= buy_ceiling and net_gap is not None and net_gap <= 10
+    candidate = None
+    if flags:
+        signal = 'risk'
+        reason = '先复核报价与挂单条件。' + flags[0]
+    elif liquidity:
+        signal = 'liquidity'
+        reason = liquidity[0]
+    elif bid is None:
+        signal = 'incomplete'
+        reason = '缺少可用于估算卖出的有效求购价或数量。'
+    elif directional and bid is not None and (leading == 'sell' or buy_price_ok):
+        signal, candidate = 'review', leading
+        evidence = [rule['evidence'] for rule in rules if rule['side'] == leading]
+        reason = '等待日线和周线复核。' + ' '.join(evidence[:2])
+    else:
+        signal = 'wait'
+        if directional and leading == 'buy':
+            reason = '买入价未满足参考价上限或当前买卖成本过高。'
+        elif coverage < 30:
+            reason = '已记录盘口，继续积累参考报价或历史快照。'
+        else:
+            reason = '已取得报价，支持同一方向的证据不足。'
+    for label, _ in TIMEFRAMES.values():
+        unavailable(label, '等待符合复核条件后获取该周期的 K 线，也可在详情中查看。')
+    flow = {
+        str(hours): {field: float(change[field]) for field in
+                     ('elapsed_hours', 'supply', 'demand', 'supply_pct', 'demand_pct', 'price_pct')
+                     if change[field] is not None}
+        for hours, change in changes.items()
+    }
+    meaningful_flow = any(
+        abs(change.get('supply_pct', 0)) >= 20 or abs(change.get('demand_pct', 0)) >= 20
+        for change in flow.values()
+    )
+    needs_review = candidate is not None or (supply >= MIN_STOCK and demand is not None and (
+        meaningful_flow or (max(buy, sell) >= 12 and not flags and not liquidity)
+    ))
+    return {
+        'signal': signal, 'buy': buy if coverage else None, 'sell': sell if coverage else None,
+        'coverage': coverage, 'quote_at': int(current.updateTime),
+        'reason': reason, 'flags': flags, 'notes': liquidity + notes, 'rules': rules, 'candidate': candidate,
+        'flow': flow, 'needs_review': needs_review,
+        'metrics': {
+            **raw,
+            'ask': ask, 'supply': supply, 'bid': bid, 'demand': demand, 'spread': spread,
+            'net_bid': net_bid, 'net_gap': net_gap, 'break_even': ask / (1 - fee),
+            'reference': ref if enough_ref else None, 'reference_quotes': peers,
+            'buy_ceiling': buy_ceiling, 'modeled_edge': modeled_edge,
+        },
+    }
+
+
+def _totals(rules):
+    coverage = sum(rule['weight'] for rule in rules if rule['side'] != 'missing')
+    buy = round(sum(rule['points'] for rule in rules if rule['side'] == 'buy'), 1)
+    sell = round(sum(rule['points'] for rule in rules if rule['side'] == 'sell'), 1)
+    return coverage, buy, sell
+
+
+def meets_action_score(side, coverage, buy, sell):
+    points, opposing = (buy, sell) if side == 'buy' else (sell, buy)
+    minimum = BUY_SCORE_MIN if side == 'buy' else ACTION_SCORE_MIN
+    return (points is not None and opposing is not None and coverage >= ACTION_COVERAGE_MIN
+            and points >= minimum and points - opposing >= ACTION_MARGIN_MIN)
+
+
+def trend(frame, period, now):
+    label, days = TIMEFRAMES[period]
+    duration = pd.Timedelta(days=days)
+    anchor = pd.Timestamp(now, unit='s', tz='UTC')
+    # Treat ambiguous timestamps conservatively and keep one point per period.
+    closed = frame.loc[frame.t <= anchor - duration].copy()
+    calendar = closed.t.dt.tz_convert('Asia/Shanghai').dt.normalize()
+    if period == 'week':
+        calendar -= pd.to_timedelta((calendar.dt.dayofweek + 1) % 7, unit='d')
+    closed['bucket'] = calendar
+    closed = closed.drop_duplicates('bucket', keep='last')
+    closed['ma5'] = closed.c.rolling(5).mean()
+    closed['ma20'] = closed.c.rolling(20).mean()
+    chart = [
+        {
+            't': int(row.t.timestamp()), 'o': row.o, 'h': row.h, 'l': row.l, 'c': row.c,
+            'ma5': row.ma5 if pd.notna(row.ma5) else None,
+            'ma20': row.ma20 if pd.notna(row.ma20) else None,
+        }
+        for row in closed.tail(30).itertuples()
+    ]
+    if len(closed) < 21:
+        return {'side': 'missing', 'evidence': f'{label}只有 {len(closed)} 根可用，需要至少 21 根确认均线。', 'chart': chart}
+    recent = closed.tail(21)
+    last, previous = recent.iloc[-1], recent.iloc[-2]
+    if anchor - last.t > 3 * duration or not recent.bucket.diff().iloc[1:].eq(duration).all():
+        return {'side': 'missing', 'evidence': f'{label}过期或最近 21 个周期不连续。', 'chart': chart}
+    if last.c > last.ma5 > last.ma20 > previous.ma20:
+        side, direction = 'buy', '偏强，收盘价高于 MA5，MA5 高于 MA20，MA20 上行'
+    elif last.c < last.ma5 < last.ma20 < previous.ma20:
+        side, direction = 'sell', '偏弱，收盘价低于 MA5，MA5 低于 MA20，MA20 下行'
+    else:
+        side, direction = 'neutral', '方向未确认'
+    evidence = f'{label}{direction}。收盘 {last.c:,.2f}，MA5 {last.ma5:,.2f}，MA20 {last.ma20:,.2f}。'
+    distance = (last.c / last.ma20 - 1) * 100
+    result = {'side': side, 'evidence': evidence, 'chart': chart, 'strength': abs(distance)}
+    if period == 'week' and len(closed) >= 26 and closed.bucket.tail(26).diff().iloc[1:].eq(duration).all():
+        window = closed.tail(26)
+        low, high = float(window.l.min()), float(window.h.max())
+        slope = float((last.ma20 / closed.ma20.iloc[-5] - 1) * 100)
+        eight_weeks = float((last.c / closed.c.iloc[-9] - 1) * 100)
+        position = float((last.c - low) / (high - low) * 100) if high > low else 50.
+
+        def contribution(value, full, weight):
+            return max(-1., min(1., value / full)) * weight
+
+        score = round(50 + contribution(distance, 15, 20) + contribution(slope, 8, 20)
+                      + contribution(eight_weeks, 20, 10), 1)
+        result['long'] = {
+            'score': score, 'position': position,
+            'trend': '长线偏强' if score >= 60 else '长线偏弱' if score <= 40 else '长线震荡',
+            'evidence': f'处于 26 周高低区间的 {position:.0f}% 位置。收盘较周 MA20 {distance:+.1f}%，'
+                        f'周 MA20 四周斜率 {slope:+.1f}%，八周价格变化 {eight_weeks:+.1f}%。',
+        }
+    return result
+
+
+def market_patterns(result, technical):
+    long = technical.get('week', {}).get('long')
+    daily = technical.get('day', {})
+    chart = daily.get('chart', [])
+    patterns = []
+    flow = result.get('flow', {})
+
+    def report(kind, label, explanation):
+        patterns.append({'kind': kind, 'label': label, 'evidence': explanation})
+
+    for hours in ('1', '24'):
+        change = flow.get(hours, {})
+        demand = change.get('demand_pct')
+        price = change.get('price_pct')
+        if demand is not None and price is not None and abs(demand) >= 40 and abs(change['demand']) >= MIN_STOCK and abs(price) < 2:
+            report('order_shift', '求购挂单骤变',
+                   f'约 {change["elapsed_hours"]:.1f} 小时内求购量变化 {demand:+.1f}%，在售价仅变动 {price:+.1f}%。')
+            break
+
+    if long is None or daily.get('side') == 'missing' or len(chart) < 11:
+        return long, patterns
+
+    prior = chart[-11:-1]
+    last = chart[-1]
+    support = min(bar['l'] for bar in prior)
+    resistance = max(bar['h'] for bar in prior)
+    daily_range = last['h'] - last['l']
+    lower_wick = (min(last['o'], last['c']) - last['l']) / daily_range if daily_range > 0 else 0
+    shifts = flow.get('24', {})
+    supply, demand = shifts.get('supply_pct'), shifts.get('demand_pct')
+    quote_change = shifts.get('price_pct')
+    position = long['position']
+    close_held = last['c'] >= support and .98 <= last['c'] / chart[-4]['c'] <= 1.08
+    enough_shifts = supply is not None and demand is not None and all(
+        abs(shifts.get(field, 0)) >= MIN_STOCK for field in ('supply', 'demand')
+    )
+    if (position <= 30 and close_held and enough_shifts and supply <= -20 and demand >= 20
+            and quote_change is not None and -2 <= quote_change <= 5):
+        report('accumulation', '低位承接迹象',
+               f'价格位于 26 周区间的 {position:.0f}% 位置，日线支撑 {support:,.2f} 仍守住。'
+               f'约 {shifts["elapsed_hours"]:.1f} 小时内在售量 {supply:+.1f}%，求购量 {demand:+.1f}%，'
+               f'在售价 {quote_change:+.1f}%。')
+    if long['score'] >= 55 and last['l'] <= .99 * support and last['c'] >= support and lower_wick >= .4:
+        report('shakeout', '下探后收回，类似洗盘形态',
+               f'日内低点 {last["l"]:,.2f} 跌破此前支撑 {support:,.2f}，收盘回到 {last["c"]:,.2f}，'
+               f'下影线占当日价格区间 {lower_wick:.0%}，长线结构分 {long["score"]:.1f}。')
+    if position >= 70 and last['h'] >= 1.01 * resistance and last['c'] < resistance:
+        if enough_shifts and supply >= 20 and demand <= -20:
+            report('distribution', '冲高回落并出现供给压力',
+                   f'日内高点 {last["h"]:,.2f} 突破 {resistance:,.2f} 后收回至 {last["c"]:,.2f}，'
+                   f'约 {shifts["elapsed_hours"]:.1f} 小时内在售量 {supply:+.1f}%，求购量 {demand:+.1f}%。')
+        else:
+            report('failed_breakout', '高位突破回落',
+                   f'价格位于 26 周区间的 {position:.0f}% 位置。日内高点 {last["h"]:,.2f} '
+                   f'越过此前压力 {resistance:,.2f}，收盘回到 {last["c"]:,.2f}。')
+    return long, patterns
+
+
+def confirm(result, technical):
+    for period, (name, _) in TIMEFRAMES.items():
+        rule = next(rule for rule in result['rules'] if rule['name'] == name)
+        observed = technical[period]
+        side = observed['side']
+        points = _points(rule['weight'], observed.get('strength', 0), 0, 12, .65) if side in ('buy', 'sell') else 0.
+        rule.update(side=side, evidence=observed['evidence'], points=points)
+    coverage, buy, sell = _totals(result['rules'])
+    long, patterns = market_patterns(result, technical)
+    result.update(coverage=coverage, buy=buy, sell=sell, technical=technical, long=long, patterns=patterns)
+    candidate = result['candidate']
+    if candidate is None:
+        return result
+    if not all(technical[period]['side'] == candidate for period in TIMEFRAMES):
+        result.update(signal='wait', reason='日线和周线未同时确认初筛方向。请查看各周期依据。')
+    elif long is None:
+        result.update(signal='wait', reason='长线周线样本不足，暂不确认买入或出手方向。')
+    elif candidate == 'buy' and (
+        long['score'] < 40 or any(p['kind'] in ('distribution', 'failed_breakout') for p in patterns)
+    ):
+        result.update(signal='wait', reason='长线结构偏弱或出现高位突破回落，等待风险解除。')
+    elif candidate == 'sell' and any(p['kind'] in ('accumulation', 'shakeout') for p in patterns):
+        result.update(signal='wait', reason='下跌方向遇到低位承接或下探收回的反向证据，先观察支撑。')
+    elif not meets_action_score(candidate, coverage, buy, sell):
+        minimum = BUY_SCORE_MIN if candidate == 'buy' else ACTION_SCORE_MIN
+        result.update(signal='wait', reason=f'方向已确认。当前得分、覆盖或领先分差未同时达到 '
+                      f'{minimum}、{ACTION_COVERAGE_MIN}、{ACTION_MARGIN_MIN} 分。')
+    else:
+        order_side = result['metrics']
+        evidence = ' '.join(rule['evidence'] for rule in result['rules'] if rule['side'] == candidate
+                            and rule['name'] not in ('日线', '周线'))
+        if candidate == 'buy':
+            condition = f'日线和周线均偏强，观察买入价上限为 {order_side["buy_ceiling"]:,.2f}。'
+        else:
+            condition = f'日线和周线均偏弱。若已持有，按当前求购价估算每件净收入 {order_side["net_bid"]:,.2f}。'
+        result.update(signal=candidate, reason=f'{condition} {evidence}')
+    return result
+
+
+def reclassify_risk(result):
+    """Keep old observations while moving ordinary liquidity constraints into their own view."""
+    if result['signal'] != 'risk' or 'notes' in result:
+        return False
+    risk, liquidity, incomplete, notes = [], [], [], []
+    for flag in result['flags']:
+        if flag.startswith(('仅 ', '买卖价差')):
+            liquidity.append(flag)
+        elif flag.startswith('求购价格或数量异常'):
+            incomplete.append(flag)
+        elif flag.startswith('其他有效平台报价差距') or '价格和在售量同向变化' in flag:
+            notes.append(flag)
+        else:
+            risk.append(flag)
+    result.update(flags=risk, notes=liquidity + incomplete + notes)
+    if risk:
+        result.update(reason='先复核报价与挂单条件。' + risk[0])
+    elif liquidity:
+        result.update(signal='liquidity', reason=liquidity[0])
+    elif incomplete:
+        result.update(signal='incomplete', reason='缺少可用于估算卖出的有效求购价或数量。')
+    else:
+        result.update(signal='wait', reason='已记录参考价分歧或供需变化，等待新报价确认方向。')
+    return True

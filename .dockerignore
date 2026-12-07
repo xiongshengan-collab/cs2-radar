@@ -1,0 +1,9 @@
+**
+!Dockerfile
+!requirements.txt
+!*.py
+!radar.ico
+!.streamlit/
+!.streamlit/config.toml
+**/*secret*
+**/*.sqlite*

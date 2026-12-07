@@ -1,0 +1,374 @@
+import os
+import sqlite3
+import time
+from html import escape
+
+import pandas as pd
+import plotly.graph_objects as go
+import streamlit as st
+
+from inventory import holdings
+from inventory_view import purchase_form
+from market_population import POPULATION_MAX, POPULATION_MIN, item_url
+from market_scan import inspect_item, pause_scan, progress, standings, start_scan
+from market_signals import (
+    ACTION_COVERAGE_MIN, ACTION_MARGIN_MIN, ACTION_QUOTE_AGE, ACTION_SCORE_MIN,
+    BUY_SCORE_MIN, SIGNALS, TIMEFRAMES, meets_action_score,
+)
+from radar_core import QUOTE_MAX_AGE
+from steam_mcp import MCPError
+from trade_plan import BUY_STRONG, trade_plan
+from trade_plan_view import show_trade_plan
+
+STATE = {'running': '扫描中', 'pausing': '当前批次结束后暂停', 'paused': '已暂停', 'done': '已完成'}
+BOARDS = {'买入候选': 'buy', '出手候选': 'sell', '全部结果': 'all'}
+
+
+def _local_time(timestamp):
+    if timestamp is None:
+        return '缺失'
+    local = pd.Timestamp(timestamp, unit='s', tz='UTC').tz_convert('Asia/Shanghai')
+    return local.strftime('%m-%d %H:%M')
+
+
+def _technical_charts(technical, item):
+    for period, (label, _) in TIMEFRAMES.items():
+        data = technical[period]
+        st.markdown(f'**{label}** · {data["evidence"]}')
+        if not data['chart']:
+            continue
+        frame = pd.DataFrame(data['chart'])
+        shown = pd.to_datetime(frame.t, unit='s', utc=True).dt.tz_convert('Asia/Shanghai').dt.tz_localize(None)
+        chart = go.Figure(go.Candlestick(
+            x=shown, open=frame.o, high=frame.h, low=frame.l, close=frame.c, name=label,
+        ))
+        chart.add_scatter(x=shown, y=frame.ma5, name='MA5', mode='lines')
+        chart.add_scatter(x=shown, y=frame.ma20, name='MA20', mode='lines')
+        chart.update_layout(xaxis_title='北京时间', xaxis_rangeslider_visible=False, height=340)
+        st.plotly_chart(chart, key=f'market_{period}_{item}')
+
+
+def _judgment(row, now):
+    if row['signal'] in ('buy', 'sell'):
+        if row['quote_at'] is None or now - row['quote_at'] > ACTION_QUOTE_AGE:
+            return '需复核报价'
+        if not meets_action_score(row['signal'], row['coverage'], row['buy'], row['sell']):
+            return SIGNALS['wait']
+    return SIGNALS[row['signal']]
+
+
+def _inspection_matches(cached, identity, row, now):
+    if not isinstance(cached, dict) or cached.get('identity') != identity:
+        return False
+    if not 0 <= now - cached['checked'] <= ACTION_QUOTE_AGE:
+        return False
+    return cached.get('original') == row
+
+
+def _reason_card(row, current_run, key, position):
+    st.subheader(row['label'])
+    st.caption(row['item'])
+    identity = (current_run['platform'], row['round_id'], row['item'])
+    if st.button('复核这一档的最新报价和日周线'):
+        st.session_state.pop('market_inspection', None)
+        try:
+            with st.spinner('正在查询该外观的最新报价、日线和周线…'):
+                analysis = inspect_item(key, row['item'], current_run['platform'], row['fee'])
+            if analysis['quote_at'] is not None and row['quote_at'] is not None and analysis['quote_at'] < row['quote_at']:
+                st.warning('复核返回的报价时间早于榜单，以下沿用较新的榜单记录。')
+            else:
+                st.session_state.market_inspection = {
+                    'identity': identity, 'checked': time.time(), 'analysis': analysis,
+                    'original': row,
+                }
+        except (MCPError, ValueError) as exc:
+            st.error(str(exc))
+    cached = st.session_state.get('market_inspection')
+    if _inspection_matches(cached, identity, row, time.time()):
+        row = {**row, **cached['analysis']}
+        st.caption(f'手动复核于 {_local_time(cached["checked"])}（北京时间）。')
+    if row['quote_at'] is not None and time.time() - row['quote_at'] > QUOTE_MAX_AGE:
+        st.warning('此报价已过期，以下分数仅供回看。')
+    st.write(f'**{_judgment(row, time.time())}** · {row["reason"]}')
+    show_trade_plan(row, position, f'market_plan_{current_run["platform"]}_{row["item"]}')
+    for flag in row['flags']:
+        st.warning(flag)
+    for note in row.get('notes', []):
+        st.caption(note)
+    purchase_form(row['item'], row['label'], current_run['platform'], 'market')
+    people = row.get('holders')
+    population = f'存世量 {row["population"]:,} 件 · 核验于 {_local_time(row["population_at"])}'
+    if people:
+        population += f' · {people:,} 位持有者 · 每位平均 {row["population"] / people:.2f} 件'
+    st.caption(population)
+    st.link_button('SteamDT 饰品详情', item_url(row['item']))
+    if row['wear_attempts'] > 1:
+        st.caption(f'从 {row["first_wear"]} 向下查了 {row["wear_attempts"]} 档，当前外观为 {row["wear"]}。')
+    metric = row['metrics']
+    summary = {
+        '在售价': metric.get('ask'), '有效求购价': metric.get('bid'),
+        '接口在售量': metric.get('raw_supply'), '接口求购量': metric.get('raw_demand'),
+        '参考买入上限': metric.get('buy_ceiling'),
+        '按求购价估算净收入': metric.get('net_bid'), '买入后保本挂牌价': metric.get('break_even'),
+    }
+    st.dataframe(pd.DataFrame([summary]).round(2), hide_index=True)
+    st.caption(f'平台报价更新于 {_local_time(metric.get("source_time"))}（北京时间） · 卖出费率 {row["fee"]:.1%}')
+    if metric.get('net_bid') is not None:
+        cost = st.number_input('每件实际买入总成本（选填）', min_value=0.0, step=1.0, key=f'market_cost_{row["item"]}')
+        if cost > 0:
+            difference = metric['net_bid'] - cost
+            st.caption(f'按当前求购报价扣费估算，每件盈亏 {difference:+,.2f}（{difference / cost:+.1%}）。')
+    if row['rules']:
+        st.dataframe([{
+            '规则': rule['name'], '权重': rule['weight'],
+            '买入分': rule['points'] if rule['side'] == 'buy' else 0 if rule['side'] != 'missing' else None,
+            '出手分': rule['points'] if rule['side'] == 'sell' else 0 if rule['side'] != 'missing' else None,
+            '依据': rule['evidence'],
+        } for rule in row['rules']], hide_index=True)
+    long = row.get('long')
+    if long is not None:
+        st.write(f'**{long["trend"]} · {long["score"]:.1f}/100** · {long["evidence"]}')
+    else:
+        st.caption('长线判断需要至少 26 根连续、可确认的周线。')
+    for pattern in row.get('patterns', []):
+        st.info(f'{pattern["label"]} · {pattern["evidence"]}')
+    if row.get('patterns'):
+        st.caption('盘面迹象来自报价、挂单快照和 K 线，无法确认交易者身份或操作意图。')
+    technical = row.get('technical')
+    if technical is not None:
+        _technical_charts(technical, row['item'])
+
+
+def _set_detail(view_key, item):
+    st.session_state[view_key] = item
+
+
+def _open_table_item(view_key, widget_key):
+    _set_detail(view_key, st.session_state[widget_key])
+
+
+def _candidate_cards(rows, now, view_key, positions):
+    for index in range(0, len(rows), 2):
+        columns = st.columns(2, gap='small')
+        for column, row in zip(columns, rows[index:index + 2]):
+            side = row['signal']
+            plan = trade_plan(row, now)
+            judgment = _judgment(row, now)
+            title = plan['title'] if plan else judgment
+            points = row.get(side)
+            badge = f'{points:.1f} 分' if points is not None else judgment
+            metric = row['metrics']
+            ask = f'¥{metric["ask"]:,.2f}' if metric.get('ask') is not None else '缺失'
+            bid = f'¥{metric["bid"]:,.2f}' if metric.get('bid') is not None else '缺失'
+            with column.container(border=True):
+                st.markdown(
+                    f'<div class="radar-card-top radar-{side}">'
+                    f'<strong>{escape(row["label"])}</strong><span>{escape(badge)}</span></div>',
+                    unsafe_allow_html=True,
+                )
+                if plan:
+                    st.write(f'{title} · {plan["summary"]}')
+                else:
+                    st.write(row['reason'])
+                st.caption(f'在售 {ask} · 有效求购 {bid} · 报价 {_local_time(row["quote_at"])}')
+                held = positions.get(row['item'], {}).get('quantity', 0)
+                if held:
+                    st.caption(f'已登记持仓 {held:,} 件')
+                st.button(
+                    '查看操作计划' if plan and plan['steps'] else '查看判断依据',
+                    key=f'{view_key}_open_{row["item"]}', on_click=_set_detail, args=(view_key, row['item']),
+                )
+
+
+def _active_candidates(run_id, side, now, term=''):
+    raw = standings(run_id, side, term=term)
+    rows = [row for row in raw if trade_plan(row, now)['steps']]
+    return rows, len(raw) == 100
+
+
+def _collect_details(run):
+    total, processed = run['total'], run['processed']
+    skipped, unknown = run['skipped'] or 0, run['unknown'] or 0
+    st.progress(min(processed / total, 1.) if total else 0.,
+                text=f'本轮已处理 {processed:,} / {total:,} 款' if total else '正在准备饰品目录')
+    st.caption(f'已查报价 {run["checked"]:,} 档 · 最近一小时有效 {run["fresh"]:,} 款 · '
+               f'等待日周线复核 {run["reviews"]:,} 款')
+    st.caption(f'SteamDT 存世量 {POPULATION_MIN:,}–{POPULATION_MAX:,} 件。每款先检查符合范围且有有效报价的最佳外观。')
+    st.caption(f'近 24 小时已核实 {run["population_cached"]:,} 档存世量 · 待查报价 {run["population_ready"]:,} 档 · '
+               f'本轮超出范围 {skipped:,} 款 · 存世量未确认 {unknown:,} 款')
+    st.caption(f'目录更新于 {_local_time(run["catalog_at"])}（北京时间） · 本轮卖出费率 {run["fee"]:.1%}')
+
+
+def _scan_action(key, platform, run, fee):
+    state = run['state'] if run else None
+    waiting_for_worker = state == 'paused' and run['enabled'] and os.getenv('RADAR_EXTERNAL_SCANNER') == '1'
+    if state == 'running' or waiting_for_worker:
+        if st.button('暂停扫描'):
+            pause_scan(run['id'])
+            st.rerun()
+    elif state == 'pausing':
+        st.caption('当前批次完成后暂停。')
+    elif st.button('继续持续扫描' if state == 'paused' else '开始持续扫描', type='primary'):
+        try:
+            start_scan(key, platform, fee)
+            st.rerun()
+        except ValueError as exc:
+            st.warning(str(exc))
+
+
+def _comparison_table(rows, now, view_key):
+    choices = {row['item']: row for row in rows}
+    widget_key = f'{view_key}_select'
+    st.selectbox(
+        '查看分步操作与日周线', list(choices), index=None, placeholder='选择一件饰品',
+        format_func=lambda value: f'{choices[value]["label"]} · {value}',
+        key=widget_key, on_change=_open_table_item, args=(view_key, widget_key),
+    )
+    cutoff = now - QUOTE_MAX_AGE
+    st.dataframe([{
+        '饰品': row['label'], '外观': row['wear'], '判断': _judgment(row, now),
+        '报价有效期': (
+            '有效' if row['quote_at'] >= cutoff else '已过期'
+        ) if row['quote_at'] is not None else '报价不足',
+        '买入分': row['buy'], '出手分': row['sell'], '覆盖分 / 100': row['coverage'],
+        '存世量': row['population'], '长线分': row['long']['score'] if row.get('long') else None,
+        '盘面迹象': '、'.join(pattern['label'] for pattern in row.get('patterns', [])),
+        '在售价': row['metrics'].get('ask'), '接口在售量': row['metrics'].get('raw_supply'),
+        '接口求购量': row['metrics'].get('raw_demand'),
+        '报价时间': _local_time(row['metrics'].get('source_time')), '理由': row['reason'],
+    } for row in rows], hide_index=True)
+
+
+def _market_board(key, platforms, mobile):
+    with st.container(key='scan_controls'):
+        heading, controls = st.columns([4, 1], vertical_alignment='center')
+        heading.subheader('全盘扫描')
+        settings = controls.popover('扫描设置', width='stretch')
+        with settings:
+            requested = st.query_params.get('platform')
+            platform = st.selectbox(
+                '全盘评分平台', list(platforms), format_func=platforms.get, key='market_platform',
+                index=list(platforms).index(requested) if requested in platforms else 0,
+            )
+            fee = st.number_input('新一轮卖出手续费 %', 0., 30., 2.5, key='market_fee') / 100
+    run = progress(platform)
+    if run is None:
+        st.info(f'{platforms[platform]} 还没有扫描记录。启动后会先核实存世量，再查询报价和日周线。')
+        _scan_action(key, platform, run, fee)
+        return
+    state = run['state']
+    waiting_for_worker = state == 'paused' and run['enabled'] and os.getenv('RADAR_EXTERNAL_SCANNER') == '1'
+    if state == 'paused' and run['enabled'] and not waiting_for_worker:
+        try:
+            start_scan(key, platform, run['fee'])
+            st.rerun()
+        except ValueError as exc:
+            st.warning(str(exc))
+    with settings:
+        _scan_action(key, platform, run, fee)
+        _collect_details(run)
+    if state == 'paused' and not waiting_for_worker:
+        st.warning('扫描已暂停。可在「扫描设置」里继续。')
+    elif state == 'pausing':
+        st.info('当前批次完成后暂停。')
+    if run['note'] and not waiting_for_worker:
+        st.warning(run['note'])
+    last = _local_time(run['last_quote']) if run['last_quote'] is not None else '本轮等待首份有效报价'
+    state_label = '等待独立扫描进程' if waiting_for_worker else STATE[state]
+    st.caption(f'{platforms[platform]} · {state_label} · 最近有效报价 {last}')
+
+    now = time.time()
+    candidates = {}
+    board_names = {}
+    for label, side in BOARDS.items():
+        if side == 'all':
+            board_names[label] = label
+            continue
+        candidates[side], capped = _active_candidates(run['id'], side, now)
+        count = len(candidates[side])
+        board_names[label] = f'{label}  {count}' + ('+' if capped else '')
+    with st.container(key='scan_board'):
+        view = st.radio('榜单', list(BOARDS), format_func=board_names.get,
+                        horizontal=True, key='market_board', label_visibility='collapsed')
+    board = BOARDS[view]
+    detail_key = f'market_detail_{platform}_{board}'
+    alert_item = st.query_params.get('item', '')
+    alert_identity = (platform, alert_item)
+    if (alert_item and st.query_params.get('platform', platform) == platform
+            and st.session_state.get('market_opened_alert') != alert_identity):
+        _set_detail(detail_key, alert_item)
+        st.session_state.market_opened_alert = alert_identity
+    detail = st.session_state.get(detail_key)
+    if detail:
+        st.button('返回榜单', on_click=_set_detail, args=(detail_key, None), key=f'{detail_key}_back')
+        records = standings(run['id'], 'all', include_old=True, term=detail)
+        row = next((saved for saved in records if saved['item'] == detail), None)
+        if row is None:
+            st.info('此确切外观已不在当前存世量范围或最新榜单。可在「饰品查询」核对完整 Steam 市场名。')
+        else:
+            positions = {p['item']: p for p in holdings()}
+            _reason_card(row, run, key, positions.get(row['item']))
+        return
+
+    with st.expander('筛选与显示'):
+        term = st.text_input('按中文或 Steam 市场名搜索', key=f'market_search_{platform}_{board}')
+        show_cards = st.toggle('卡片视图', value=mobile or board in ('buy', 'sell'), key=f'market_cards_{board}')
+        selected, include_old = board, False
+        min_buy = BUY_SCORE_MIN
+        only_held = False
+        if board == 'buy':
+            min_buy = st.number_input('买入分门槛', min_value=BUY_SCORE_MIN, max_value=100,
+                                     value=BUY_SCORE_MIN, step=1, key='market_min_buy')
+            st.caption(f'{BUY_SCORE_MIN} 分起试单，{BUY_STRONG} 分起为强信号。日周线同向、盘口和长线条件达标，'
+                       f'覆盖至少 {ACTION_COVERAGE_MIN} 分，领先至少 {ACTION_MARGIN_MIN} 分。')
+        elif board == 'sell':
+            only_held = st.checkbox('只看榜内已登记的持仓', key='market_only_held')
+            st.caption(f'出手分至少 {ACTION_SCORE_MIN}，已收盘的日线和周线均偏弱，按可交易的持仓件数计算计划。')
+        else:
+            options = {'all': '全部分类', 'patterns': '盘面异动', **SIGNALS}
+            selected = st.selectbox('查看结果', list(options), format_func=options.get, key='market_filter')
+            include_old = st.checkbox('也看过期结果')
+        st.caption('方向榜仅纳入报价在 30 分钟内且可形成计划的饰品。每榜最多读取 100 款，更多匹配可用完整名称搜索。')
+
+    if board in candidates:
+        rows = _active_candidates(run['id'], board, now, term)[0] if term.strip() else candidates[board]
+        if board == 'buy' and min_buy > BUY_SCORE_MIN:
+            rows = [row for row in rows if row['buy'] >= min_buy]
+    else:
+        rows = standings(run['id'], selected, include_old, term)
+    positions = {p['item']: p for p in holdings()} if rows else {}
+    if only_held:
+        rows = [row for row in rows if row['item'] in positions]
+    if not rows:
+        if term.strip() or only_held or min_buy > BUY_SCORE_MIN or selected != board:
+            st.info('当前筛选条件下暂无结果，可展开「筛选与显示」调整。')
+        elif not run['fresh']:
+            if waiting_for_worker:
+                st.info('启动请求已保存，独立扫描进程接手后会更新报价。')
+            elif run['checked'] or state != 'running':
+                st.info('当前没有符合时效要求的有效报价。')
+            else:
+                st.info('正在核验存世量并准备首批行情。')
+        elif board in candidates:
+            st.info(f'当前没有通过{view[:2]}条件的饰品。')
+            if run['reviews']:
+                st.caption(f'有 {run["reviews"]:,} 款仍在等待日线和周线复核。')
+        else:
+            st.info('当前榜单暂无可展示的结果。')
+        return
+    if show_cards:
+        page_size = 6
+        pages = (len(rows) + page_size - 1) // page_size
+        page = st.selectbox('结果页', range(1, pages + 1),
+                            format_func=lambda p: f'第 {p} / {pages} 页') if pages > 1 else 1
+        _candidate_cards(rows[(page - 1) * page_size:page * page_size], now, detail_key, positions)
+    else:
+        _comparison_table(rows, now, detail_key)
+
+
+@st.fragment(run_every=12)
+def show_market_scan(key, platforms, mobile=False):
+    try:
+        _market_board(key, platforms, mobile)
+    except sqlite3.Error:
+        st.error('无法访问全盘扫描数据库，请检查 SQLite 文件与目录权限。')

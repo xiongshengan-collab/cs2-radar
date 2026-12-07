@@ -1,0 +1,889 @@
+import json
+import logging
+import os
+import sqlite3
+import threading
+import time
+from contextlib import closing
+from uuid import uuid4
+
+import pandas as pd
+
+from market_alerts import SCHEMA as ALERT_SCHEMA, deliver_next, record_buy_alert
+from market_population import (
+    PAGE_INTERVAL, POPULATION_MAX, POPULATION_MIN, POPULATION_TTL, USER_AGENT,
+    PopulationError, fetch_counts, page_client, read_robots,
+)
+from market_signals import (
+    ACTION_QUOTE_AGE, BUY_SCORE_MIN, TIMEFRAMES, assess, confirm, market_patterns, reclassify_risk, trend,
+)
+from names_zh import WEARS
+from radar_core import QUOTE_MAX_AGE, candles, db, history, quotes, save
+from steam_mcp import MCPError, call, call_klines
+from steam_open import BATCH_INTERVAL, BATCH_SIZE, CATALOG_INTERVAL, SteamOpenError, batch_prices, catalog, client
+from trade_plan import BUY_STRONG, trade_plan
+
+LEASE_SECONDS = 180
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS market_catalog (
+    item TEXT PRIMARY KEY, label TEXT NOT NULL, fetched_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS market_runs (
+    id INTEGER PRIMARY KEY, platform TEXT NOT NULL, fee REAL NOT NULL,
+    state TEXT NOT NULL, owner TEXT NOT NULL, lease_until REAL NOT NULL,
+    started_at INTEGER NOT NULL, catalog_at INTEGER,
+    total INTEGER NOT NULL DEFAULT 0, processed INTEGER NOT NULL DEFAULT 0,
+    valid INTEGER NOT NULL DEFAULT 0, note TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS market_items (
+    run_id INTEGER NOT NULL, item TEXT NOT NULL, label TEXT NOT NULL,
+    signal TEXT, quote_at INTEGER, buy INTEGER, sell INTEGER, coverage INTEGER,
+    risks INTEGER, detail TEXT, PRIMARY KEY (run_id, item)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS market_items_signal ON market_items(run_id, signal, quote_at);
+CREATE TABLE IF NOT EXISTS market_timing (name TEXT PRIMARY KEY, ready_at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS market_wear_runs (
+    run_id INTEGER PRIMARY KEY, checked INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS market_wear_queue (
+    run_id INTEGER NOT NULL, family TEXT NOT NULL, item TEXT NOT NULL,
+    choices TEXT NOT NULL, step INTEGER NOT NULL DEFAULT 0,
+    done INTEGER NOT NULL DEFAULT 0, review INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(run_id, family), UNIQUE(run_id, item)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS market_wear_pending ON market_wear_queue(run_id, done, family);
+CREATE INDEX IF NOT EXISTS market_wear_review ON market_wear_queue(run_id, review);
+CREATE TABLE IF NOT EXISTS market_latest (
+    platform TEXT NOT NULL, family TEXT NOT NULL, run_id INTEGER NOT NULL, item TEXT NOT NULL,
+    patterns INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(platform, family)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS market_latest_item ON market_latest(platform,item);
+CREATE TABLE IF NOT EXISTS market_watch (
+    platform TEXT PRIMARY KEY, enabled INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS market_population (
+    item TEXT PRIMARY KEY, copies INTEGER, fetched_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS market_population_runs (
+    run_id INTEGER PRIMARY KEY, skipped INTEGER NOT NULL DEFAULT 0,
+    unknown INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS market_holders (
+    item TEXT PRIMARY KEY, holders INTEGER NOT NULL, fetched_at REAL NOT NULL
+);
+"""
+
+
+def _connect():
+    connection = db()
+    connection.row_factory = sqlite3.Row
+    try:
+        connection.executescript(SCHEMA + ALERT_SCHEMA)
+    except sqlite3.Error:
+        connection.close()
+        raise
+    return connection
+
+
+def _last_run(connection, platform):
+    return connection.execute(
+        """SELECT r.*, w.checked, p.run_id AS population_run, p.skipped, p.unknown,
+                  COALESCE(s.enabled, 0) AS enabled
+           FROM market_runs r JOIN market_wear_runs w ON w.run_id=r.id
+           LEFT JOIN market_population_runs p ON p.run_id=r.id
+           LEFT JOIN market_watch s ON s.platform=r.platform
+           WHERE r.platform=? ORDER BY r.id DESC LIMIT 1""", (platform,),
+    ).fetchone()
+
+
+def progress(platform):
+    with closing(_connect()) as connection:
+        run = _last_run(connection, platform)
+        if run is None:
+            return None
+        status = dict(run)
+        now = time.time()
+        if run['state'] in ('running', 'pausing') and run['lease_until'] <= now:
+            status.update(state='paused', note='后台进程已中断，可以继续扫描。')
+        status['fresh'] = connection.execute(
+            """SELECT COUNT(*) FROM market_latest l
+               JOIN market_items m ON m.run_id=l.run_id AND m.item=l.item
+               JOIN market_population p ON p.item=m.item
+               WHERE l.platform=? AND m.quote_at>=? AND p.fetched_at>=?
+               AND p.copies BETWEEN ? AND ?""",
+            (platform, now - QUOTE_MAX_AGE, now - POPULATION_TTL, POPULATION_MIN, POPULATION_MAX),
+        ).fetchone()[0]
+        status['last_quote'] = connection.execute(
+            'SELECT MAX(quote_at) FROM market_items WHERE run_id=?', (run['id'],),
+        ).fetchone()[0]
+        status['reviews'] = connection.execute(
+            'SELECT COUNT(*) FROM market_wear_queue WHERE run_id=? AND review=1', (run['id'],),
+        ).fetchone()[0]
+        timing = connection.execute("SELECT ready_at FROM market_timing WHERE name='batch'").fetchone()
+        status['next_at'] = timing['ready_at'] if timing else now
+        status['population_ready'] = connection.execute(
+            """SELECT COUNT(*) FROM market_wear_queue q JOIN market_population p ON p.item=q.item
+               WHERE q.run_id=? AND q.done=0 AND p.fetched_at>=? AND p.copies BETWEEN ? AND ?""",
+            (run['id'], now - POPULATION_TTL, POPULATION_MIN, POPULATION_MAX),
+        ).fetchone()[0]
+        status['population_cached'] = connection.execute(
+            'SELECT COUNT(*) FROM market_population WHERE fetched_at>=? AND copies IS NOT NULL',
+            (now - POPULATION_TTL,),
+        ).fetchone()[0]
+        return status
+
+
+def standings(run_id, signal, include_old=False, term='', min_buy=BUY_SCORE_MIN):
+    filters = [
+        'l.platform=(SELECT platform FROM market_runs WHERE id=?)',
+        'p.fetched_at>=?', 'p.copies BETWEEN ? AND ?',
+    ]
+    params = [run_id, time.time() - POPULATION_TTL, POPULATION_MIN, POPULATION_MAX]
+    if signal == 'patterns':
+        filters.append('l.patterns>0')
+    elif signal != 'all':
+        filters.append('m.signal=?')
+        params.append(signal)
+    if signal == 'buy':
+        filters.append('m.buy>=?')
+        params.append(max(min_buy, BUY_SCORE_MIN))
+    if not include_old and signal != 'unpriced':
+        filters.append('m.quote_at>=?')
+        max_age = ACTION_QUOTE_AGE if signal in ('buy', 'sell') else QUOTE_MAX_AGE
+        params.append(time.time() - max_age)
+    if term.strip():
+        filters.append('(instr(lower(m.item), lower(?))>0 OR instr(m.label, ?)>0)')
+        params.extend([term.strip(), term.strip()])
+    order = {
+        'buy': 'buy DESC', 'sell': 'sell DESC', 'risk': 'risks DESC',
+    }.get(signal, 'risks DESC, MAX(COALESCE(buy,0), COALESCE(sell,0)) DESC')
+    with closing(_connect()) as connection:
+        rows = connection.execute(
+            f'SELECT m.run_id,m.item,m.label,m.detail,r.fee,p.copies,p.fetched_at,h.holders FROM market_latest l '
+            f'JOIN market_items m ON m.run_id=l.run_id AND m.item=l.item '
+            f'JOIN market_population p ON p.item=m.item '
+            f'LEFT JOIN market_holders h ON h.item=p.item AND h.fetched_at>=p.fetched_at '
+            f'JOIN market_runs r ON r.id=m.run_id WHERE {" AND ".join(filters)} '
+            f'ORDER BY {order}, m.quote_at DESC, m.item LIMIT 100', params,
+        ).fetchall()
+    return [dict(
+        item=row['item'], label=row['label'], round_id=row['run_id'], fee=row['fee'],
+        population=row['copies'], population_at=row['fetched_at'], holders=row['holders'], **json.loads(row['detail']),
+    ) for row in rows]
+
+
+def latest_result(platform, item):
+    with closing(_connect()) as connection:
+        row = connection.execute(
+            """SELECT r.fee,m.detail,p.copies,p.fetched_at FROM market_latest l
+               JOIN market_items m ON m.run_id=l.run_id AND m.item=l.item
+               LEFT JOIN market_population p ON p.item=m.item
+               JOIN market_runs r ON r.id=m.run_id WHERE l.platform=? AND l.item=?""",
+            (platform, item),
+        ).fetchone()
+    if row is None:
+        return None
+    return dict(fee=row['fee'], population=row['copies'], population_at=row['fetched_at'], **json.loads(row['detail']))
+
+
+def population_info(item):
+    with closing(_connect()) as connection:
+        row = connection.execute(
+            """SELECT p.copies AS population,p.fetched_at AS population_at,h.holders
+               FROM market_population p LEFT JOIN market_holders h ON h.item=p.item AND h.fetched_at>=p.fetched_at
+               WHERE p.item=? AND p.fetched_at>=?""", (item, time.time() - POPULATION_TTL),
+        ).fetchone()
+    return dict(row) if row is not None else {}
+
+
+def wear_groups(items):
+    """Group canonical names by finish and edition, sorting outer wear best first."""
+    order = {wear: rank for rank, wear in enumerate(WEARS)}
+    groups = {}
+    for item, label in items:
+        family, separator, wear = item.rpartition(' (')
+        if separator and item.endswith(')') and wear[:-1] in order:
+            wear = wear[:-1]
+            groups.setdefault(family, []).append((order[wear], item, label, WEARS[wear]))
+    return {
+        family: [(item, label, wear) for _, item, label, wear in sorted(variants)]
+        for family, variants in groups.items()
+    }
+
+
+def _new_round(connection, platform, fee, owner, now):
+    run_id = connection.execute(
+        """INSERT INTO market_runs(platform,fee,state,owner,lease_until,started_at)
+           VALUES (?,?,'running',?,?,?)""", (platform, fee, owner, now + LEASE_SECONDS, int(now)),
+    ).lastrowid
+    connection.execute('INSERT INTO market_wear_runs(run_id) VALUES (?)', (run_id,))
+    connection.execute('INSERT INTO market_population_runs(run_id) VALUES (?)', (run_id,))
+    return run_id
+
+
+def _claim_run(platform, fee, *, background=False, external_request=False):
+    now = time.time()
+    owner = uuid4().hex
+    with closing(_connect()) as connection, connection:
+        connection.execute('BEGIN IMMEDIATE')
+        connection.execute(
+            """UPDATE market_runs SET state='paused', note='后台进程已中断，可以继续扫描。'
+               WHERE state IN ('running','pausing') AND lease_until<=?""", (now,),
+        )
+        if connection.execute("SELECT 1 FROM market_runs WHERE state IN ('running','pausing')").fetchone():
+            if background:
+                return None
+            raise ValueError('已有一轮全盘扫描正在运行，请先暂停该平台的扫描。')
+        previous = _last_run(connection, platform)
+        if background:
+            monitored = connection.execute('SELECT enabled FROM market_watch WHERE platform=?', (platform,)).fetchone()
+            if monitored is None or not monitored['enabled']:
+                return None
+            if previous is not None:
+                fee = previous['fee']
+        if previous is not None and previous['state'] == 'paused' and previous['population_run'] is not None:
+            run_id = previous['id']
+            connection.execute(
+                "UPDATE market_runs SET state='running', owner=?, lease_until=?, note='' WHERE id=?",
+                (owner, now + LEASE_SECONDS, run_id),
+            )
+        else:
+            run_id = _new_round(connection, platform, fee, owner, now)
+        connection.execute(
+            'INSERT INTO market_watch VALUES (?,1) ON CONFLICT(platform) DO UPDATE SET enabled=1',
+            (platform,),
+        )
+        if external_request:
+            connection.execute(
+                "UPDATE market_runs SET state='paused', lease_until=0, note='等待独立扫描进程接手。' WHERE id=?", (run_id,),
+            )
+    return run_id, owner
+
+
+def start_scan(key, platform, fee):
+    if not key.strip():
+        raise ValueError('请先配置 SteamDT API Key。')
+    if not 0 <= fee <= .30:
+        raise ValueError('卖出手续费率需在 0% 至 30% 之间。')
+    external = os.getenv('RADAR_EXTERNAL_SCANNER') == '1'
+    run_id, owner = _claim_run(platform, fee, external_request=external)
+    if external:
+        return
+    worker = threading.Thread(target=_watch, args=(key, run_id, owner), name='market-scan', daemon=True)
+    try:
+        worker.start()
+    except RuntimeError:
+        _finish(run_id, owner, 'paused', '后台扫描未能启动，可以继续扫描。')
+        raise ValueError('后台扫描未能启动。') from None
+
+
+def pause_scan(run_id):
+    with closing(_connect()) as connection, connection:
+        platform = connection.execute('SELECT platform FROM market_runs WHERE id=?', (run_id,)).fetchone()
+        if platform is not None:
+            connection.execute('UPDATE market_watch SET enabled=0 WHERE platform=?', (platform['platform'],))
+            connection.execute(
+                "UPDATE market_runs SET state='pausing' WHERE platform=? AND state='running'", (platform['platform'],),
+            )
+
+
+def _finish(run_id, owner, state, note=''):
+    with closing(_connect()) as connection, connection:
+        saved = connection.execute(
+            'UPDATE market_runs SET state=?, note=?, lease_until=0 WHERE id=? AND owner=?',
+            (state, note, run_id, owner),
+        )
+        if saved.rowcount and state == 'paused':
+            connection.execute(
+                'UPDATE market_watch SET enabled=0 WHERE platform=(SELECT platform FROM market_runs WHERE id=?)',
+                (run_id,),
+            )
+
+
+def _queue(api, run_id, owner):
+    with closing(_connect()) as connection:
+        run = connection.execute(
+            "SELECT total FROM market_runs WHERE id=? AND owner=? AND state='running'", (run_id, owner),
+        ).fetchone()
+        if run is None or run['total']:
+            return
+        cached_at = connection.execute('SELECT MAX(fetched_at) FROM market_catalog').fetchone()[0]
+    items = None
+    note = ''
+    if cached_at is None or time.time() - cached_at >= CATALOG_INTERVAL:
+        try:
+            items = catalog(api)
+        except SteamOpenError as exc:
+            if cached_at is None or not (exc.rate_limited or exc.retryable):
+                raise
+            note = '目录刷新暂不可用，本轮沿用上一份 SteamDT 目录。'
+    with closing(_connect()) as connection, connection:
+        connection.execute('BEGIN IMMEDIATE')
+        if not connection.execute(
+            "SELECT 1 FROM market_runs WHERE id=? AND owner=? AND total=0 AND state IN ('running','pausing')",
+            (run_id, owner),
+        ).fetchone():
+            return
+        if items is not None:
+            cached_at = int(time.time())
+            connection.execute('DELETE FROM market_catalog')
+            connection.executemany(
+                'INSERT INTO market_catalog VALUES (?,?,?)',
+                ((name, label, cached_at) for name, label in items.items()),
+            )
+        groups = wear_groups(connection.execute('SELECT item,label FROM market_catalog'))
+        if not groups:
+            raise SteamOpenError('SteamDT 目录没有可识别磨损外观的饰品。')
+        connection.executemany(
+            'INSERT INTO market_wear_queue(run_id,family,item,choices) VALUES (?,?,?,?)',
+            ((run_id, family, choices[0][0], json.dumps(choices, ensure_ascii=False))
+             for family, choices in groups.items()),
+        )
+        connection.execute(
+            'UPDATE market_runs SET total=?, catalog_at=?, lease_until=?, note=? WHERE id=?',
+            (len(groups), cached_at, time.time() + LEASE_SECONDS, note, run_id),
+        )
+
+
+def _reserve_batch(run_id, owner):
+    with closing(_connect()) as connection, connection:
+        connection.execute('BEGIN IMMEDIATE')
+        run = connection.execute(
+            'SELECT * FROM market_runs WHERE id=? AND owner=?', (run_id, owner),
+        ).fetchone()
+        if run is None or run['state'] not in ('running', 'pausing'):
+            return None, [], 0
+        now = time.time()
+        if run['state'] == 'running':
+            _advance_population(connection, run_id, now)
+            run = connection.execute('SELECT * FROM market_runs WHERE id=?', (run_id,)).fetchone()
+        finished_quotes = run['total'] and run['processed'] == run['total']
+        if finished_quotes and not connection.execute(
+            'SELECT 1 FROM market_wear_queue WHERE run_id=? AND review=1 LIMIT 1', (run_id,),
+        ).fetchone():
+            connection.execute("UPDATE market_runs SET state='done', lease_until=0 WHERE id=?", (run_id,))
+            return None, [], 0
+        if run['state'] == 'pausing':
+            connection.execute("UPDATE market_runs SET state='paused', lease_until=0 WHERE id=?", (run_id,))
+            return None, [], 0
+        connection.execute('UPDATE market_runs SET lease_until=? WHERE id=?', (now + LEASE_SECONDS, run_id))
+        if finished_quotes:
+            return run, [], 0
+        timing = connection.execute("SELECT ready_at FROM market_timing WHERE name='batch'").fetchone()
+        if timing and timing['ready_at'] > now:
+            return run, [], timing['ready_at'] - now
+        rows = connection.execute(
+            """SELECT q.item FROM market_wear_queue q JOIN market_population p ON p.item=q.item
+               WHERE q.run_id=? AND q.done=0 AND p.fetched_at>=? AND p.copies BETWEEN ? AND ?
+               ORDER BY q.family LIMIT ?""",
+            (run_id, now - POPULATION_TTL, POPULATION_MIN, POPULATION_MAX, BATCH_SIZE),
+        ).fetchall()
+        if not rows or (len(rows) < min(20, BATCH_SIZE) and _uncached_item(connection, run_id, now)):
+            return run, [], 0
+        connection.execute(
+            """INSERT INTO market_timing(name,ready_at) VALUES ('batch',?)
+               ON CONFLICT(name) DO UPDATE SET ready_at=excluded.ready_at""",
+            (now + BATCH_INTERVAL,),
+        )
+        return run, [row['item'] for row in rows], 0
+
+
+def _advance_population(connection, run_id, now):
+    rejected = connection.execute(
+        """SELECT q.family,q.choices,q.step,p.copies FROM market_wear_queue q
+           JOIN market_population p ON p.item=q.item
+           WHERE q.run_id=? AND q.done=0 AND p.fetched_at>=?
+           AND (p.copies IS NULL OR p.copies<? OR p.copies>?)
+           LIMIT 500""", (run_id, now - POPULATION_TTL, POPULATION_MIN, POPULATION_MAX),
+    ).fetchall()
+    completed = skipped = unknown = 0
+    for row in rejected:
+        choices, next_step = json.loads(row['choices']), row['step'] + 1
+        if next_step < len(choices):
+            connection.execute(
+                'UPDATE market_wear_queue SET item=?,step=? WHERE run_id=? AND family=?',
+                (choices[next_step][0], next_step, run_id, row['family']),
+            )
+            continue
+        names = [item for item, _, _ in choices]
+        binds = ','.join('?' for _ in names)
+        states = connection.execute(
+            f"""SELECT MAX(copies BETWEEN ? AND ?) AS qualified, MAX(copies IS NULL) AS missing
+                FROM market_population WHERE item IN ({binds})""", (POPULATION_MIN, POPULATION_MAX, *names),
+        ).fetchone()
+        if not states['qualified']:
+            if states['missing']:
+                unknown += 1
+            else:
+                skipped += 1
+        completed += 1
+        connection.execute(
+            'UPDATE market_wear_queue SET done=1 WHERE run_id=? AND family=?', (run_id, row['family']),
+        )
+    if completed:
+        connection.execute(
+            'UPDATE market_runs SET processed=processed+? WHERE id=?', (completed, run_id),
+        )
+        connection.execute(
+            'UPDATE market_population_runs SET skipped=skipped+?,unknown=unknown+? WHERE run_id=?',
+            (skipped, unknown, run_id),
+        )
+
+
+def _uncached_item(connection, run_id, now):
+    row = connection.execute(
+        """SELECT q.item FROM market_wear_queue q LEFT JOIN market_population p ON p.item=q.item
+           WHERE q.run_id=? AND q.done=0 AND (p.fetched_at IS NULL OR p.fetched_at<?)
+           ORDER BY q.family LIMIT 1""",
+        (run_id, now - POPULATION_TTL),
+    ).fetchone()
+    return row['item'] if row else None
+
+
+def _pending_population(run_id):
+    with closing(_connect()) as connection:
+        return _uncached_item(connection, run_id, time.time())
+
+
+def cache_population(counts, primary=None, holders=None):
+    checked_at = time.time()
+    with closing(_connect()) as connection, connection:
+        connection.executemany(
+            """INSERT INTO market_population(item,copies,fetched_at)
+               SELECT ?,?,? WHERE EXISTS (SELECT 1 FROM market_catalog WHERE item=?)
+               ON CONFLICT(item) DO UPDATE SET copies=excluded.copies,fetched_at=excluded.fetched_at""",
+            ((item, count, checked_at, item) for item, count in counts.items()),
+        )
+        if holders and counts.get(primary) and holders <= counts[primary]:
+            connection.execute(
+                """INSERT INTO market_holders(item,holders,fetched_at)
+                   SELECT ?,?,? WHERE EXISTS (SELECT 1 FROM market_population WHERE item=?)
+                   ON CONFLICT(item) DO UPDATE SET holders=excluded.holders,fetched_at=excluded.fetched_at""",
+                (primary, holders, checked_at, primary),
+            )
+
+
+def _evaluate_batch(run, names, records, now):
+    placeholders = ','.join('?' for _ in names)
+    platform, fee = run['platform'], run['fee']
+    with closing(_connect()) as connection:
+        previous = pd.read_sql_query(
+            f'SELECT item,t,price,supply,demand FROM snapshots '
+            f'WHERE platform=? AND t>=? AND item IN ({placeholders}) ORDER BY t',
+            connection, params=(platform, now - 28 * 3600, *names),
+        )
+    histories = dict(tuple(previous.groupby('item')))
+    empty = previous.iloc[:0]
+    results, snapshots = [], []
+    for name in names:
+        frame = quotes(records.get(name, []), now=now)
+        result = assess(frame, platform, histories.get(name, empty), fee)
+        results.append((name, result))
+        for row in frame.loc[frame.valid & (frame.platform == platform)].itertuples():
+            snapshots.append((
+                name, platform, int(row.updateTime), float(row.sellPrice), int(row.sellCount),
+                int(row.biddingCount) if row.bid_valid else None,
+            ))
+    return results, snapshots
+
+
+def _commit_batch(run_id, owner, results, snapshots):
+    with closing(_connect()) as connection, connection:
+        connection.execute('BEGIN IMMEDIATE')
+        if not connection.execute(
+            "SELECT 1 FROM market_runs WHERE id=? AND owner=? AND state IN ('running','pausing')",
+            (run_id, owner),
+        ).fetchone():
+            return False
+        platform = connection.execute('SELECT platform FROM market_runs WHERE id=?', (run_id,)).fetchone()['platform']
+        done = valid = 0
+        for name, result in results:
+            row = connection.execute(
+                'SELECT family, choices, step FROM market_wear_queue WHERE run_id=? AND item=? AND done=0',
+                (run_id, name),
+            ).fetchone()
+            if row is None:
+                raise ValueError('扫描批次位置已变化。')
+            choices, step = json.loads(row['choices']), row['step']
+            if result['signal'] == 'unpriced' and step + 1 < len(choices):
+                connection.execute(
+                    'DELETE FROM market_latest WHERE platform=? AND family=? AND item=?',
+                    (platform, row['family'], name),
+                )
+                connection.execute(
+                    'UPDATE market_wear_queue SET item=?, step=? WHERE run_id=? AND family=?',
+                    (choices[step + 1][0], step + 1, run_id, row['family']),
+                )
+                continue
+            _, label, wear = choices[step]
+            result.update(wear=wear, first_wear=choices[0][2], wear_attempts=step + 1)
+            if result['signal'] == 'unpriced':
+                result['reason'] = '本轮符合存世量条件的外观未取得所选平台的有效在售报价。'
+            connection.execute(
+                """INSERT INTO market_items(run_id,item,label,signal,quote_at,buy,sell,coverage,risks,detail)
+                   VALUES (?,?,?,?,?,?,?,?,?,?)""", (run_id, name, label) + _result_fields(result),
+            )
+            connection.execute(
+                'UPDATE market_wear_queue SET done=1, review=? WHERE run_id=? AND family=?',
+                (int(result.get('needs_review', False)), run_id, row['family']),
+            )
+            connection.execute(
+                """INSERT INTO market_latest(platform,family,run_id,item) VALUES (?,?,?,?)
+                   ON CONFLICT(platform,family) DO UPDATE SET run_id=excluded.run_id,item=excluded.item,patterns=0""",
+                (platform, row['family'], run_id, name),
+            )
+            done += 1
+            valid += result['quote_at'] is not None
+        connection.executemany(
+            'INSERT OR IGNORE INTO snapshots(item,platform,t,price,supply,demand) VALUES (?,?,?,?,?,?)',
+            snapshots,
+        )
+        connection.execute(
+            'UPDATE market_runs SET processed=processed+?, valid=valid+?, lease_until=? WHERE id=?',
+            (done, valid, time.time() + LEASE_SECONDS, run_id),
+        )
+        connection.execute('UPDATE market_wear_runs SET checked=checked+? WHERE run_id=?', (len(results), run_id))
+        return True
+
+
+def _result_fields(result):
+    return (
+        result['signal'], result['quote_at'], result['buy'], result['sell'], result['coverage'],
+        len(result['flags']), json.dumps(result, ensure_ascii=False, allow_nan=False),
+    )
+
+
+def _read_technical_group(key, names, platform, schemas):
+    requests = [
+        {'marketHashName': name, 'platform': platform, 'granularity': granularity, 'recentPoints': 100}
+        for name in names for granularity in TIMEFRAMES
+    ]
+    replies = call_klines(key, requests, schemas)
+    analysis = {name: {} for name in names}
+    now = time.time()
+    for params, reply in zip(requests, replies):
+        granularity = params['granularity']
+        try:
+            if isinstance(reply, MCPError):
+                raise reply
+            result = trend(candles(reply), granularity, now)
+        except (MCPError, ValueError) as exc:
+            if isinstance(exc, MCPError) and (exc.retryable or exc.blocked):
+                raise
+            result = {'side': 'missing', 'evidence': str(exc), 'chart': []}
+        analysis[params['marketHashName']][granularity] = result
+    return analysis
+
+
+def inspect_item(key, name, platform, fee):
+    schemas = call(key)
+    data = call(key, 'get_item_prices', {'marketHashName': name}, schemas=schemas)
+    frame = quotes(data)
+    result = assess(frame, platform, history(name, platform), fee)
+    save(name, frame.loc[frame.platform == platform])
+    technical = _read_technical_group(key, [name], platform, schemas)[name]
+    if result['rules']:
+        return confirm(result, technical)
+    long, patterns = market_patterns(result, technical)
+    return dict(result, technical=technical, long=long, patterns=patterns)
+
+
+def _pending_reviews(run_id, limit):
+    with closing(_connect()) as connection:
+        return connection.execute(
+            """SELECT m.item,m.detail FROM market_wear_queue q
+               JOIN market_items m ON m.run_id=q.run_id AND m.item=q.item
+               WHERE q.run_id=? AND q.review=1
+               ORDER BY m.signal='review' DESC, m.quote_at, m.item LIMIT ?""", (run_id, limit),
+        ).fetchall()
+
+
+def _commit_review(run_id, owner, item, result):
+    with closing(_connect()) as connection, connection:
+        saved = connection.execute(
+            """UPDATE market_items SET signal=?, quote_at=?, buy=?, sell=?, coverage=?, risks=?, detail=?
+               WHERE run_id=? AND item=?
+               AND EXISTS (SELECT 1 FROM market_runs WHERE id=? AND owner=? AND state IN ('running','pausing'))""",
+            _result_fields(result) + (run_id, item, run_id, owner),
+        )
+        if saved.rowcount:
+            connection.execute(
+                'UPDATE market_wear_queue SET review=0 WHERE run_id=? AND item=?', (run_id, item),
+            )
+            connection.execute(
+                'UPDATE market_latest SET patterns=? WHERE run_id=? AND item=?',
+                (len(result.get('patterns', [])), run_id, item),
+            )
+            if result['signal'] == 'buy':
+                inputs = connection.execute(
+                    """SELECT r.platform,r.fee,m.label,p.copies AS population,p.fetched_at AS population_at
+                       FROM market_items m JOIN market_runs r ON r.id=m.run_id
+                       JOIN market_population p ON p.item=m.item
+                       WHERE r.id=? AND m.item=?""", (run_id, item),
+                ).fetchone()
+                if inputs is not None:
+                    record_buy_alert(connection, dict(result, item=item, **dict(inputs)), time.time())
+
+
+def _retry_batch(run_id, owner, message, delay):
+    with closing(_connect()) as connection, connection:
+        saved = connection.execute(
+            "UPDATE market_runs SET note=? WHERE id=? AND owner=? AND state='running'",
+            (message, run_id, owner),
+        )
+        if saved.rowcount:
+            connection.execute(
+                "UPDATE market_timing SET ready_at=MAX(ready_at,?) WHERE name='batch'",
+                (time.time() + delay,),
+            )
+
+
+def _watch(key, run_id, owner):
+    update_risk_labels()
+    while True:
+        _run(key, run_id, owner)
+        with closing(_connect()) as connection, connection:
+            connection.execute('BEGIN IMMEDIATE')
+            finished = connection.execute(
+                """SELECT r.platform,r.fee FROM market_runs r JOIN market_watch w ON w.platform=r.platform
+                   WHERE r.id=? AND r.owner=? AND r.state='done' AND w.enabled=1""",
+                (run_id, owner),
+            ).fetchone()
+            active = connection.execute("SELECT 1 FROM market_runs WHERE state IN ('running','pausing')").fetchone()
+            if finished is None or active is not None:
+                return
+            run_id = _new_round(connection, finished['platform'], finished['fee'], owner, time.time())
+
+
+def update_risk_labels():
+    before, after = 0, 0
+    with closing(_connect()) as connection, connection:
+        connection.execute('BEGIN IMMEDIATE')
+        rows = connection.execute(
+            """SELECT m.run_id,m.item,m.detail FROM market_latest l
+               JOIN market_items m ON m.run_id=l.run_id AND m.item=l.item WHERE m.signal='risk'""",
+        ).fetchall()
+        for row in rows:
+            result = json.loads(row['detail'])
+            before += 1
+            if reclassify_risk(result):
+                connection.execute(
+                    """UPDATE market_items SET signal=?, quote_at=?, buy=?, sell=?, coverage=?, risks=?, detail=?
+                       WHERE run_id=? AND item=?""",
+                    _result_fields(result) + (row['run_id'], row['item']),
+                )
+            after += result['signal'] == 'risk'
+    return before, after
+
+
+def _update_checked_signal(alert, current):
+    with closing(_connect()) as connection, connection:
+        connection.execute('BEGIN IMMEDIATE')
+        prior = connection.execute(
+            """SELECT m.detail FROM market_latest l JOIN market_items m ON m.run_id=l.run_id AND m.item=l.item
+               WHERE l.platform=? AND l.item=? AND l.run_id=? AND m.signal='buy' AND m.buy=? AND m.quote_at=?""",
+            (alert['platform'], alert['item'], alert['run_id'], alert['score'], alert['quote_at']),
+        ).fetchone()
+        if prior is None:
+            return
+        old = json.loads(prior['detail'])
+        detail = dict(current, **{field: old[field] for field in ('wear', 'first_wear', 'wear_attempts') if field in old})
+        connection.execute(
+            """UPDATE market_items SET signal=?,quote_at=?,buy=?,sell=?,coverage=?,risks=?,detail=?
+               WHERE run_id=? AND item=?""",
+            _result_fields(detail) + (alert['run_id'], alert['item']),
+        )
+        connection.execute(
+            'UPDATE market_latest SET patterns=? WHERE platform=? AND run_id=? AND item=?',
+            (len(current.get('patterns', [])), alert['platform'], alert['run_id'], alert['item']),
+        )
+
+
+def _confirm_notification_quote(key, alert):
+    try:
+        current = inspect_item(key, alert['item'], alert['platform'], alert['fee'])
+    except (MCPError, ValueError, sqlite3.Error):
+        return None
+    if current['quote_at'] is None:
+        if (current['metrics'].get('source_time') or 0) >= alert['quote_at']:
+            _update_checked_signal(alert, current)
+            return False
+        return None
+    if current['quote_at'] < alert['quote_at']:
+        return None
+    row = dict(current, fee=alert['fee'], population=alert['population'], population_at=alert['population_at'])
+    plan = trade_plan(row, time.time()) if current['signal'] == 'buy' else None
+    if (not plan or not plan['ready'] or current['buy'] < BUY_STRONG
+            or current['metrics']['ask'] > float(alert['max_price'])):
+        _update_checked_signal(alert, current)
+        return False
+    return {'score': current['buy'], 'max_price': plan['price'], 'target': plan['target'], 'reason': current['reason']}
+
+
+def _run(key, run_id, owner):
+    try:
+        with client(key) as api, page_client() as site:
+            _queue(api, run_id, owner)
+            failures = 0
+            schemas = None
+            review_ready_at = 0
+            alert_check_at = 0
+            population_ready_at = 0
+            robots = None
+            while True:
+                run, names, delay = _reserve_batch(run_id, owner)
+                if run is None:
+                    return
+                if time.time() >= alert_check_at and not names:
+                    try:
+                        deliver_next(recheck=lambda alert: _confirm_notification_quote(key, alert))
+                    except sqlite3.Error:
+                        logging.getLogger(__name__).warning('暂时无法写入推送状态。')
+                    alert_check_at = time.time() + 15
+                if not names:
+                    if 0 < delay < 5:
+                        time.sleep(min(delay, 3))
+                        continue
+                    pending = []
+                    if time.time() >= review_ready_at:
+                        limit = min(6, max(1, int(delay / 2))) if delay else 6
+                        pending = _pending_reviews(run_id, limit)
+                    if not pending:
+                        robots, population_ready_at = _population_step(
+                            site, robots, run_id, owner, population_ready_at,
+                        )
+                        pause = min(delay or 2, max(.1, population_ready_at - time.time()), 3)
+                        time.sleep(pause)
+                        continue
+                    recent = {}
+                    for row in pending:
+                        result = json.loads(row['detail'])
+                        if time.time() - result['quote_at'] <= QUOTE_MAX_AGE:
+                            recent[row['item']] = result
+                        else:
+                            _finish_review(run_id, owner, row['item'], result)
+                    if recent:
+                        try:
+                            if schemas is None:
+                                schemas = call(key)
+                            read = _read_technical_group(key, list(recent), run['platform'], schemas)
+                        except MCPError as exc:
+                            if exc.retryable or '配额' in str(exc):
+                                review_ready_at = time.time() + BATCH_INTERVAL
+                                continue
+                            raise
+                        for item, result in recent.items():
+                            confirm(result, read[item])
+                            _finish_review(run_id, owner, item, result)
+                    continue
+                try:
+                    records = batch_prices(api, names)
+                except SteamOpenError as exc:
+                    if not exc.retryable and not exc.rate_limited:
+                        raise
+                    failures += 1
+                    delay = max(BATCH_INTERVAL, min(300, 30 * 2 ** min(failures, 4)))
+                    _retry_batch(run_id, owner, f'{exc} 将自动重试这批报价。', delay)
+                    continue
+                failures = 0
+                results, snapshots = _evaluate_batch(run, names, records, time.time())
+                if not _commit_batch(run_id, owner, results, snapshots):
+                    return
+    except SteamOpenError as exc:
+        _finish(run_id, owner, 'paused', f'{exc} 已保存进度，可以继续扫描。')
+    except PopulationError as exc:
+        _finish(run_id, owner, 'paused', f'{exc} 已保存存世量和扫描进度。')
+    except MCPError as exc:
+        _finish(run_id, owner, 'paused', f'日周线复核遇到问题。{exc} 已保存进度。')
+    except Exception as exc:
+        logging.getLogger(__name__).error('全盘扫描中断（%s）', type(exc).__name__)
+        _finish(run_id, owner, 'paused', '本批未入库，已保留此前进度。可继续扫描。')
+
+
+def _finish_review(run_id, owner, item, result):
+    if time.time() - result['quote_at'] > QUOTE_MAX_AGE:
+        result.update(signal='wait', reason='候选报价已过期。需要新报价才能形成方向信号。')
+    _commit_review(run_id, owner, item, result)
+
+
+def _population_step(site, robots, run_id, owner, earliest):
+    now = time.time()
+    if earliest > now:
+        return robots, earliest
+    item = _pending_population(run_id)
+    if item is None:
+        return robots, now + 2
+    try:
+        if robots is None:
+            robots = read_robots(site)
+        started = time.time()
+        counts, holders = fetch_counts(site, robots, item)
+        cache_population(counts, item, holders)
+    except PopulationError as exc:
+        if not exc.delay:
+            raise
+        with closing(_connect()) as connection, connection:
+            connection.execute(
+                "UPDATE market_runs SET note=? WHERE id=? AND owner=? AND state='running'",
+                (f'存世量核验延后。{exc} 继续处理已核验数据。', run_id, owner),
+            )
+        return robots, time.time() + exc.delay
+    with closing(_connect()) as connection, connection:
+        connection.execute(
+            "UPDATE market_runs SET note='' WHERE id=? AND owner=? AND note LIKE '存世量核验延后。%'",
+            (run_id, owner),
+        )
+    delay = max(PAGE_INTERVAL, robots.crawl_delay(USER_AGENT) or 0)
+    request_rate = robots.request_rate(USER_AGENT)
+    if request_rate and request_rate.requests > 0:
+        delay = max(delay, request_rate.seconds / request_rate.requests)
+    return robots, started + delay
+
+
+def _serve(key, platform, fee):
+    while True:
+        try:
+            claim = _claim_run(platform, fee, background=True)
+            if claim is not None:
+                _watch(key, *claim)
+        except sqlite3.Error:
+            logging.getLogger(__name__).error('后台扫描暂时无法访问数据库，将重新连接。')
+        time.sleep(15)
+
+
+if __name__ == '__main__':
+    import argparse
+
+    import streamlit as st
+
+    parser = argparse.ArgumentParser(description='持续运行 SteamDT 最佳外观扫描')
+    parser.add_argument('platform', choices=('YOUPIN', 'BUFF', 'C5', 'HALOSKINS', 'STEAM'))
+    parser.add_argument('--fee', type=float, default=2.5, help='卖出手续费，按百分数填写')
+    parser.add_argument('--serve', action='store_true', help='常驻后台，恢复已经启用的扫描，尊重网页暂停状态')
+    parser.add_argument('--enable', action='store_true', help='启用后台扫描')
+    args = parser.parse_args()
+    key = str(st.secrets.get('STEAMDT_API_KEY', '')).strip()
+    if not key or not 0 <= args.fee <= 30:
+        parser.error('请配置 SteamDT API Key，并将费率设为 0% 至 30%。')
+    if args.serve:
+        if args.enable:
+            with closing(_connect()) as connection, connection:
+                connection.execute(
+                    'INSERT INTO market_watch VALUES (?,1) ON CONFLICT(platform) DO UPDATE SET enabled=1',
+                    (args.platform,),
+                )
+        try:
+            _serve(key, args.platform, args.fee / 100)
+        except KeyboardInterrupt:
+            pass
+        raise SystemExit
+    try:
+        run_id, owner = _claim_run(args.platform, args.fee / 100)
+        _watch(key, run_id, owner)
+    except ValueError as exc:
+        parser.error(str(exc))
+    except KeyboardInterrupt:
+        current = progress(args.platform)
+        if current is not None:
+            _finish(current['id'], owner, 'paused', '已手动停止。可继续扫描。')

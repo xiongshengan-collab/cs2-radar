@@ -1,0 +1,161 @@
+from decimal import Decimal, ROUND_DOWN, ROUND_UP
+
+from market_population import POPULATION_MAX, POPULATION_MIN, POPULATION_TTL
+from market_signals import ACTION_QUOTE_AGE, MIN_STOCK, TIMEFRAMES, meets_action_score
+
+BUY_STRONG = 75
+SELL_STRONG = 70
+RETURN_FLOOR = Decimal('1.02')
+CENT = Decimal('.01')
+
+
+def _decimal(value):
+    return Decimal(str(value))
+
+
+def _cents(value, rounding):
+    return value.quantize(CENT, rounding=rounding)
+
+
+def _positive(value):
+    return value is not None and value > 0
+
+
+def _blocked(reason):
+    return {'title': '先复核', 'summary': reason, 'steps': [], 'quantity': 0, 'ready': False}
+
+
+def trade_plan(row, now, *, budget=None, holding=0, sellable=0, average_cost=None):
+    side = row.get('signal')
+    if side not in ('buy', 'sell'):
+        return None
+    quote_at = row.get('quote_at')
+    if quote_at is None or not -300 <= now - quote_at <= ACTION_QUOTE_AGE:
+        return _blocked('先刷新同一平台的报价。买卖计划采用最近 30 分钟的数据。')
+    if not meets_action_score(side, row['coverage'], row['buy'], row['sell']):
+        return _blocked('方向得分、覆盖或领先分差未满足当前门槛。')
+
+    technical, long = row.get('technical') or {}, row.get('long')
+    if not long or any(technical.get(period, {}).get('side') != side for period in TIMEFRAMES):
+        return _blocked('需要用已收盘的日线和周线确认方向，并取得长线样本。')
+    day = technical['day'].get('chart', [])
+    if len(day) < 11:
+        return _blocked('需要最近 11 根已收盘日线，才能给出支撑和取消条件。')
+    prior = day[-11:-1]
+    support = min(bar['l'] for bar in prior)
+    resistance = max(bar['h'] for bar in prior)
+
+    fee = _decimal(row['fee'])
+    if not Decimal('0') <= fee <= Decimal('.30'):
+        return _blocked('当前费率无法用于估算卖出收入。')
+    metric = row['metrics']
+    bid = metric.get('bid')
+    if not _positive(bid) or (metric.get('demand') or 0) < MIN_STOCK:
+        return _blocked('缺少足量的有效求购，先在所选平台复核。')
+    ask = metric.get('ask')
+    if not _positive(ask) or bid > ask:
+        return _blocked('买卖两侧报价缺失或倒挂，请核对同一外观的挂单条件。')
+    if side == 'buy':
+        population, checked = row.get('population'), row.get('population_at')
+        if (checked is None or not 0 <= now - checked <= POPULATION_TTL
+                or population is None or not POPULATION_MIN <= population <= POPULATION_MAX):
+            return _blocked('先核实此外观的 SteamDT 存世量，确认仍在扫描范围内。')
+        ceiling = metric.get('buy_ceiling')
+        if (not _positive(ceiling) or ask > ceiling
+                or (metric.get('supply') or 0) < MIN_STOCK or (metric.get('net_gap') is None)
+                or metric['net_gap'] > 10):
+            return _blocked('在售价、参考买入上限、在售量或扣费买卖差额未同时满足入场条件。')
+        if day[-1]['c'] < support:
+            return _blocked(f'最近日线已收破前 10 个交易日的支撑 {support:,.2f} 元，等重新站稳再评估。')
+        return _buy_plan(row['buy'], fee, ask, ceiling, bid, support, resistance, budget)
+
+    quantity = max(0, min(sellable, holding))
+    return _sell_plan(row['sell'], fee, bid, resistance, holding, quantity, metric['demand'], average_cost)
+
+
+def _buy_plan(score, fee, ask, ceiling, bid, support, resistance, budget):
+    strong = score >= BUY_STRONG
+    cap = _cents(min(_decimal(ask), _decimal(ceiling)), ROUND_DOWN)
+    if cap <= 0:
+        return _blocked('报价低于系统可给出的最小限价。')
+    target = _cents(cap * RETURN_FLOOR / (1 - fee), ROUND_UP)
+    break_even = _cents(cap / (1 - fee), ROUND_UP)
+    net_bid = _cents(_decimal(bid) * (1 - fee), ROUND_DOWN)
+    initial_share, extra_share = (40, 30) if strong else (25, 25)
+    initial_max, extra_max = (3, 2) if strong else (1, 1)
+    minimum_cash = _cents(cap * 100 / initial_share, ROUND_UP)
+    # One conditional trial when budget is unknown. Explicit budgets always cap the amount.
+    count, extra = 1, 0
+    if budget is not None:
+        cash = _decimal(budget)
+        count = min(initial_max, int(cash * initial_share / 100 // cap))
+        extra = min(extra_max, int(cash * extra_share / 100 // cap)) if count else 0
+    title = '强信号 · 两段波段' if strong else '达标信号 · 小仓试单'
+    if budget is None:
+        first = f'此款可用预算至少 ¥{minimum_cash:,.2f} 时，首笔可按 {initial_share}% 上限试 1 件。'
+        summary = f'预算至少 ¥{minimum_cash:,.2f} 可试 1 件 · 每件限价 ¥{cap:,.2f}'
+    elif count:
+        first = f'首笔最多 {count} 件，合计不超过 {cap * count:,.2f} 元。' \
+                f'首笔按填写预算的 {initial_share}% 计算。'
+        summary = f'最多 {count} 件 · 每件不超过 ¥{cap:,.2f}'
+    else:
+        first = f'暂缓下单。按 {initial_share}% 的首笔预算比例，至少需要 {minimum_cash:,.2f} 元可用预算。'
+        summary = '预算不足 · 暂买 0 件'
+    second = (f'至少等下一根日线收盘。日周线依旧偏强、仍达买入分且可按原限价成交时，最多再买 {extra} 件。'
+              if extra else '先复核下一根日线和周线，当前计划的追加数量为 0 件。')
+    protection = '按波段计划持有。Steam 交易收到的 CS2 饰品有 7 天交易保护，以库存显示的可交易时间为准。'
+    target_note = (f'目标价高于此前 10 根已收盘日线的最高价 ¥{resistance:,.2f}。'
+                   if target > _decimal(resistance) else '')
+    return {
+        'title': title,
+        'summary': summary,
+        'steps': [
+            f'在所选平台核对每件挂单的外观、版本及含买方费用的价格。每件限价 ¥{cap:,.2f}。{first}',
+            second,
+            f'按当前卖出费率估算，保本挂牌 ¥{break_even:,.2f}，要覆盖成本并留出 2% 净空间，'
+            f'挂牌至少 ¥{target:,.2f}。{target_note}到价后仍要核对可成交的求购。{protection}',
+            f'实际价格超过限价、日线收盘跌破 ¥{support:,.2f} 或周线失去偏强结构时，'
+            '撤掉未成交买单。已经持有的部分等可交易并重新核对出手盘口。',
+        ],
+        'quantity': count, 'price': cap, 'target': target, 'support': support, 'ready': count > 0,
+        'net_bid': net_bid, 'exit_gap': cap - net_bid,
+    }
+
+
+def _sell_plan(score, fee, bid, resistance, holding, sellable, demand, average_cost):
+    price = _cents(_decimal(bid), ROUND_DOWN)
+    if price <= 0:
+        return _blocked('有效求购低于系统可给出的最小限价。')
+    net = _cents(price * (1 - fee), ROUND_DOWN)
+    if average_cost is None:
+        title = '分批降低持仓'
+        cost = '持仓成本未填齐，先核对实际批次成本再确认是否接受这个价格。'
+    else:
+        average = _decimal(average_cost)
+        title = '分批止盈' if net > average else '风险减仓' if net < average else '保本减仓'
+        break_even = _cents(average / (1 - fee), ROUND_UP)
+        cost = f'按已登记均价 ¥{average:,.2f}，估算每件盈亏 ¥{net - average:+,.2f}，保本挂牌 ¥{break_even:,.2f}。'
+    first_share = 2 if score >= SELL_STRONG else 1
+    planned = (first_share * sellable + 2) // 3
+    count = min(planned, demand)
+    if count:
+        start = f'从已确认能交易的 {sellable} 件中，首批最多出 {count} 件。'
+        if count < planned:
+            start += f'按持仓比例原为 {planned} 件，当前整个平台仅有 {demand} 件求购。'
+    elif holding:
+        start = f'当前记有 {holding} 件。先确认能转出的件数，再计算首批数量。此时建议出 0 件。'
+    else:
+        start = '当前库存为 0 件，建议卖出 0 件。等后续重新通过买入条件后再评估入场。'
+    rebuy = _cents(net / RETURN_FLOOR, ROUND_DOWN)
+    return {
+        'title': title, 'summary': f'首批最多 {count} 件 · 参考毛价 ¥{price:,.2f}' if count else '有可交易库存时分批出手',
+        'steps': [
+            f'{start} 以当前求购 ¥{price:,.2f} 作首批参考，单价达到该价的实际可接数量需到平台逐档确认。',
+            f'按费率估算每件到手 ¥{net:,.2f}。{cost} 求购撤单或价格低于首批参考时暂停并重新计算。',
+            f'剩余仓位等下一个日线收盘复核。周线转强或日线重新收在前 10 日高点 ¥{resistance:,.2f} 之上时，'
+            '取消剩余出手计划并复核方向。若弱势持续，用新盘口重算下一笔。',
+            f'当下按减仓处理。以后只有在日周线重新通过买入条件、能以至多 ¥{rebuy:,.2f} 含费用回补时，'
+            '才考虑用已卖出的老仓做 T。这一回补价按约 2% 净价差计算。',
+        ],
+        'quantity': count, 'price': price, 'rebuy': rebuy, 'ready': count > 0,
+    }
