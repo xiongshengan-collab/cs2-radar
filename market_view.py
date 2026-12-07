@@ -13,7 +13,7 @@ from market_population import POPULATION_MAX, POPULATION_MIN, item_url
 from market_scan import inspect_item, pause_scan, progress, standings, start_scan, supply_observations
 from market_signals import (
     ACTION_COVERAGE_MIN, ACTION_MARGIN_MIN, ACTION_QUOTE_AGE, ACTION_SCORE_MIN,
-    BUY_SCORE_MIN, EARLY_BUY_MIN, SIGNALS, SUPPLY_STATES, SUPPLY_WINDOWS, TIMEFRAMES, meets_action_score,
+    BUY_SCORE_MIN, EARLY_BUY_MIN, SIGNALS, SUPPLY_STATES, SUPPLY_WINDOWS, TIMEFRAMES, candle_wicks, meets_action_score,
     with_volume_score,
 )
 from market_volume import early_volume_conflict, volume_blocks
@@ -26,6 +26,10 @@ from trade_plan_view import show_trade_plan
 STATE = {'running': '扫描中', 'pausing': '当前批次结束后暂停', 'paused': '已暂停', 'done': '已完成'}
 BOARDS = {'买入候选': 'buy', '折价观察': 'watch', '异动跟踪': 'supply', '出手候选': 'sell', '全部结果': 'all'}
 TREND_LABELS = {'buy': '偏强', 'sell': '偏弱', 'neutral': '方向未确认', 'missing': '待核验'}
+BEHAVIOR_EVIDENCE = {
+    'shape': '影线或价格形态', 'confirmed': '有下一根收盘验证',
+    'book': '有 24 小时盘口变化', 'short_book': '有短时盘口变化',
+}
 
 
 def _local_time(timestamp):
@@ -35,7 +39,7 @@ def _local_time(timestamp):
     return local.strftime('%m-%d %H:%M')
 
 
-def _technical_charts(technical, item, rules):
+def _technical_charts(technical, item, rules, patterns):
     by_period = {rule['name']: rule for rule in rules}
     for period, (label, _) in TIMEFRAMES.items():
         data = technical[period]
@@ -70,6 +74,12 @@ def _technical_charts(technical, item, rules):
             st.caption(f'数据来源 · {data["source"]}')
         if not data['chart']:
             continue
+        wicks = data.get('wicks') or candle_wicks(data['chart'][-1])
+        if wicks:
+            last = data['chart'][-1]
+            amplitude = (last['h'] - last['l']) / last['c']
+            st.caption(f'最近已收盘 · 上影 {wicks["upper"]:.0%} · 下影 {wicks["lower"]:.0%} · 实体 {wicks["body"]:.0%}'
+                       f' · 高低价差相当于收盘价的 {amplitude:.1%}。')
         frame = pd.DataFrame(data['chart'])
         shown = pd.to_datetime(frame.t, unit='s', utc=True).dt.tz_convert('Asia/Shanghai').dt.tz_localize(None)
         chart = go.Figure(go.Candlestick(
@@ -80,6 +90,14 @@ def _technical_charts(technical, item, rules):
         if grade and grade['support'] < grade['resistance']:
             chart.add_hline(y=grade['support'], line_dash='dot', opacity=.45, annotation_text='近 10 期支撑')
             chart.add_hline(y=grade['resistance'], line_dash='dot', opacity=.45, annotation_text='近 10 期压力')
+        for pattern in patterns:
+            if pattern.get('period') != period or not pattern.get('at') or not pattern.get('price'):
+                continue
+            upper = pattern['kind'] in ('bull_trap', 'upper_rejection')
+            marked = pd.Timestamp(pattern['at'], unit='s', tz='UTC').tz_convert('Asia/Shanghai').tz_localize(None)
+            chart.add_scatter(x=[marked], y=[pattern['price']], mode='markers', name=pattern['label'],
+                              marker={'size': 11, 'symbol': 'triangle-down' if upper else 'triangle-up'},
+                              text=[pattern['evidence']], hoverinfo='text')
         chart.update_layout(xaxis_title='北京时间', xaxis_rangeslider_visible=False, height=340)
         st.plotly_chart(chart, key=f'market_{period}_{item}')
 
@@ -133,10 +151,13 @@ def _supply_board(platform, now, detail_key):
 
 
 def _activity_board(run, platform, now, detail_key):
-    mode = st.radio('跟踪类型', ['价格急涨跌', '在售量变化', '报价复核'], horizontal=True,
+    mode = st.radio('跟踪类型', ['价格急涨跌', '盘面行为', '在售量变化', '报价复核'], horizontal=True,
                     key='market_activity_mode')
     if mode == '在售量变化':
         _supply_board(platform, now, detail_key)
+        return
+    if mode == '盘面行为':
+        _behavior_board(run['id'], detail_key)
         return
     signal, reason_type = 'volatile', None
     if mode == '报价复核':
@@ -177,6 +198,31 @@ def _activity_board(run, platform, now, detail_key):
                         key=f'{detail_key}_activity_item')
     if item:
         st.button('查看报价和日周线', on_click=_set_detail, args=(detail_key, item), key=f'{detail_key}_activity')
+
+
+def _behavior_board(run_id, detail_key):
+    choices = {
+        '全部迹象': (), '低位承接': ('accumulation', 'accumulation_watch'),
+        '诱多与冲高回落': ('bull_trap', 'failed_breakout', 'distribution'),
+        '诱空与下探收回': ('bear_trap', 'shakeout'), '影线试探': ('upper_rejection', 'lower_rejection'),
+    }
+    selection = st.selectbox('看哪类盘面', list(choices), key='market_behavior_kind')
+    kinds = choices[selection]
+    term = st.text_input('搜索盘面饰品', key='market_behavior_search')
+    rows = standings(run_id, 'patterns', term=term, pattern_kinds=kinds)
+    st.caption('标记来自已收盘 K 线及同平台挂单变化。能核对的是价格形态、盘口和延续情况，参与者身份与意图未知。')
+    if not rows:
+        st.info('近期复核结果里暂无这类证据。')
+        return
+    st.dataframe([{
+        '饰品': row['label'], '周期': TIMEFRAMES.get(pattern.get('period'), ('盘口',))[0],
+        '观察': pattern['label'], '证据级别': BEHAVIOR_EVIDENCE.get(pattern.get('confidence'), '盘口线索'),
+        '触发依据': pattern['evidence'], '报价时间': _local_time(row['quote_at']),
+    } for row in rows for pattern in row['patterns'] if not kinds or pattern['kind'] in kinds], hide_index=True)
+    labels = {row['item']: row['label'] for row in rows}
+    item = st.selectbox('查看盘面详情', labels, index=None, format_func=labels.get, key=f'{detail_key}_behavior_item')
+    if item:
+        st.button('查看标记和日周线', on_click=_set_detail, args=(detail_key, item), key=f'{detail_key}_behavior')
 
 
 def _inspection_matches(cached, identity, row, now):
@@ -287,7 +333,7 @@ def _reason_card(row, current_run, key, position):
             elif 'pressure' in kinds:
                 st.info('供给压力与日周线偏弱一致，持仓下一步核对可交易数量和扣费价格。'
                         if daily == weekly == 'sell' else '盘口出现供给压力，日周线尚未共同转弱，继续观察压力位。')
-        _technical_charts(technical, row['item'], row['rules'])
+        _technical_charts(technical, row['item'], row['rules'], row.get('patterns', []))
 
 
 def _set_detail(view_key, item):

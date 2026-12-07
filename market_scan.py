@@ -17,7 +17,7 @@ from market_population import (
     PopulationError, fetch_counts, page_client, read_robots,
 )
 from market_signals import (
-    ACTION_QUOTE_AGE, EARLY_BUY_MIN, TIMEFRAMES, assess, confirm, market_patterns, reclassify_risk, trend,
+    ACTION_QUOTE_AGE, BEHAVIOR_VERSION, EARLY_BUY_MIN, TIMEFRAMES, assess, confirm, market_patterns, reclassify_risk, trend,
     with_volume_score,
 )
 from market_volume import (
@@ -160,7 +160,7 @@ def progress(platform):
         return status
 
 
-def standings(run_id, signal, include_old=False, term='', min_buy=EARLY_BUY_MIN, *, review_type=None):
+def standings(run_id, signal, include_old=False, term='', min_buy=EARLY_BUY_MIN, *, review_type=None, pattern_kinds=()):
     now = time.time()
     filters = [
         'l.platform=(SELECT platform FROM market_runs WHERE id=?)',
@@ -183,6 +183,10 @@ def standings(run_id, signal, include_old=False, term='', min_buy=EARLY_BUY_MIN,
     if review_type is not None:
         filters.append("EXISTS (SELECT 1 FROM json_each(m.detail,'$.review_types') WHERE value=?)")
         params.append(review_type)
+    if pattern_kinds:
+        kinds = ','.join('?' for _ in pattern_kinds)
+        filters.append(f"EXISTS (SELECT 1 FROM json_each(m.detail,'$.patterns') j WHERE json_extract(j.value,'$.kind') IN ({kinds}))")
+        params.extend(pattern_kinds)
     if not include_old and signal != 'unpriced':
         filters.append('m.quote_at>=?')
         max_age = ACTION_QUOTE_AGE if signal in ('buy', 'sell', 'watch') else QUOTE_MAX_AGE
@@ -194,6 +198,8 @@ def standings(run_id, signal, include_old=False, term='', min_buy=EARLY_BUY_MIN,
         'buy': 'buy DESC', 'sell': 'sell DESC', 'risk': 'risks DESC',
         'volatile': "MAX(ABS(COALESCE(json_extract(m.detail,'$.flow.24.price_pct'),0)), "
                     "ABS(COALESCE(json_extract(m.detail,'$.flow.1.price_pct'),0))) DESC",
+        'patterns': """EXISTS (SELECT 1 FROM json_each(m.detail,'$.patterns') j
+                       WHERE json_extract(j.value,'$.confidence') IN ('book','confirmed')) DESC""",
         'watch': "m.signal='wait' DESC, json_extract(m.detail, '$.metrics.modeled_edge') DESC",
     }.get(signal, 'risks DESC, MAX(COALESCE(buy,0), COALESCE(sell,0)) DESC')
     limit = '' if signal in ('buy', 'watch', 'wait') else 'LIMIT 100'
@@ -798,7 +804,7 @@ def inspect_item(key, name, platform, fee):
         confirm(result, technical)
     else:
         long, patterns = market_patterns(result, technical)
-        result.update(technical=technical, long=long, patterns=patterns)
+        result.update(technical=technical, long=long, patterns=patterns, behavior_version=BEHAVIOR_VERSION)
     fetched_at, versions = read_sales(name)
     result['volume_check'] = volume_check(technical, fetched_at, versions, time.time())
     return result
@@ -935,6 +941,35 @@ def review_saved_early_buys(run_id):
             )
 
 
+def refresh_saved_behavior(run_id):
+    with closing(_connect()) as connection, connection:
+        rows = connection.execute(
+            f"""SELECT m.run_id,m.item,m.detail FROM market_latest l
+               JOIN market_items m ON m.run_id=l.run_id AND m.item=l.item
+               WHERE l.platform=(SELECT platform FROM market_runs WHERE id=?)
+               AND m.quote_at>=? AND {non_stattrak_sql('m.item')}
+               AND json_type(m.detail,'$.technical.day')='object'
+               AND json_type(m.detail,'$.technical.week')='object'
+               AND COALESCE(json_extract(m.detail,'$.behavior_version'),0)<?""",
+            (run_id, time.time() - QUOTE_MAX_AGE, BEHAVIOR_VERSION),
+        ).fetchall()
+        for row in rows:
+            result = json.loads(row['detail'])
+            if not result.get('rules'):
+                continue
+            confirm(result, result['technical'])
+            updated = connection.execute(
+                """UPDATE market_items SET signal=?, quote_at=?, buy=?, sell=?, coverage=?, risks=?, detail=?
+                   WHERE run_id=? AND item=? AND detail=?""",
+                _result_fields(result) + (row['run_id'], row['item'], row['detail']),
+            )
+            if updated.rowcount:
+                connection.execute(
+                    'UPDATE market_latest SET patterns=? WHERE run_id=? AND item=?',
+                    (len(result['patterns']), row['run_id'], row['item']),
+                )
+
+
 def _update_checked_signal(alert, current):
     with closing(_connect()) as connection, connection:
         connection.execute('BEGIN IMMEDIATE')
@@ -998,6 +1033,7 @@ def _check_holding(key, platform, fee):
 def _run(key, run_id, owner, *, until=None):
     try:
         update_risk_labels(run_id)
+        refresh_saved_behavior(run_id)
         review_saved_early_buys(run_id)
         with client(key) as api, page_client() as site:
             _queue(api, run_id, owner)

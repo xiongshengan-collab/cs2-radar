@@ -12,7 +12,8 @@ import pandas as pd
 
 import market_scan as scan
 from market_signals import (
-    BUY_SCORE_MIN, EARLY_BUY_MIN, WEIGHTS, assess, confirm, market_patterns, reclassify_risk, trend, with_volume_score,
+    BUY_SCORE_MIN, EARLY_BUY_MIN, WEIGHTS, assess, candle_wicks, confirm, market_patterns, reclassify_risk,
+    trend, with_volume_score,
 )
 from radar_core import candles, quotes, save
 from steam_mcp import MCPError
@@ -287,6 +288,29 @@ class MarketSignalTests(unittest.TestCase):
         day['chart'][-1] = {'o': 100, 'l': 92, 'h': 105, 'c': 101}
         week['long']['score'] = 60
         self.assertEqual(market_patterns({'flow': history}, {'day': day, 'week': week})[1][0]['kind'], 'shakeout')
+
+    def test_wick_traps_have_distinct_shape_and_follow_through_evidence(self):
+        recent = [{'o': 99, 'l': 95, 'h': 105, 'c': 100}] * 10
+        upper = {'o': 100, 'l': 99, 'h': 116, 'c': 101}
+        lower = {'o': 100, 'l': 85, 'h': 102, 'c': 101}
+        more_down = {'o': 100, 'l': 97, 'h': 103, 'c': 98}
+        more_up = {'o': 101, 'l': 100, 'h': 104, 'c': 103}
+        self.assertAlmostEqual(candle_wicks(upper)['upper'], 15 / 17)
+        self.assertIsNone(candle_wicks({'o': 100, 'l': 100, 'h': 100, 'c': 100}))
+        technical = {'day': {'side': 'neutral', 'chart': recent + [upper]},
+                     'week': {'side': 'neutral', 'chart': recent + [lower, more_up]}}
+        _, patterns = market_patterns({}, technical)
+        self.assertEqual([(p['kind'], p['period'], p['confidence']) for p in patterns],
+                         [('bull_trap', 'day', 'shape'), ('bear_trap', 'week', 'confirmed')])
+        technical['day']['chart'].append(more_down)
+        _, patterns = market_patterns({}, technical)
+        self.assertEqual(patterns[0]['confidence'], 'confirmed')
+        self.assertIn('后一根已收盘', patterns[0]['evidence'])
+        technical['day']['side'] = 'missing'
+        self.assertEqual([p['kind'] for p in market_patterns({}, technical)[1]], ['bear_trap'])
+        small_range = [{'o': 5.95, 'l': 5.94, 'h': 5.97, 'c': 5.95}] * 10
+        tiny_wick = {'o': 5.95, 'l': 5.95, 'h': 5.96, 'c': 5.95}
+        self.assertEqual(market_patterns({}, {'day': {'side': 'neutral', 'chart': small_range + [tiny_wick]}})[1], [])
 
     def test_liquidity_and_reference_noise_do_not_become_anomalies(self):
         illiquid = assess(quotes(book(ask=100, demand=2, bid=80), now=NOW), 'YOUPIN', pd.DataFrame(), .025)

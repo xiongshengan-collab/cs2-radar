@@ -24,6 +24,7 @@ BUY_STRONG = 75
 EARLY_BUY_MIN = 42
 EARLY_BUY_MAX = 59.9
 EARLY_WEEK_MAX = 12
+BEHAVIOR_VERSION = 1
 BUY_MAX_ADJUSTMENT = 6
 ACTION_SCORE_MIN = 50
 ACTION_COVERAGE_MIN = 70
@@ -349,6 +350,32 @@ def closed_klines(frame, period, now):
     return closed.drop_duplicates('bucket', keep='last'), anchor, duration
 
 
+def candle_wicks(bar):
+    span = bar['h'] - bar['l']
+    if span <= 0:
+        return None
+    return {
+        'upper': (bar['h'] - max(bar['c'], bar['o'])) / span,
+        'lower': (min(bar['c'], bar['o']) - bar['l']) / span,
+        'body': abs(bar['c'] - bar['o']) / span,
+    }
+
+
+def _wick_test(bar, support, resistance):
+    wicks = candle_wicks(bar)
+    if not wicks or bar['h'] - bar['l'] < .01 * bar['c']:
+        return None
+    if support >= resistance or (bar['l'] < support and bar['h'] > resistance):
+        return None
+    if wicks['upper'] >= .45 and bar['c'] < resistance and bar['h'] >= resistance * .99:
+        breakout = bar['h'] >= resistance * 1.005
+        return 'upper', breakout, resistance, wicks['upper']
+    if wicks['lower'] >= .45 and bar['c'] > support and bar['l'] <= support * 1.01:
+        breakout = bar['l'] <= support * .995
+        return 'lower', breakout, support, wicks['lower']
+    return None
+
+
 def _grade_candles(closed, duration, side, support, resistance):
     segments = closed.bucket.diff().ne(duration).cumsum()
     continuous = closed.loc[segments.eq(segments.iloc[-1])]
@@ -391,6 +418,10 @@ def _grade_candles(closed, duration, side, support, resistance):
         if (last.c > resistance if bullish else last.c < support):
             swing += 2
             swing_notes.append('收盘突破近十期压力' if bullish else '收盘跌破近十期支撑')
+        wick = _wick_test(last, support, resistance)
+        if wick and wick[1] and wick[0] == ('upper' if bullish else 'lower'):
+            swing = max(0, swing - 1)
+            swing_notes.append('影线试破后收回，形态加分少计 1 分' if moving else '影线试破后收回，等待下一根收盘')
         if rsi is not None and (rsi >= 80 if bullish else rsi <= 20):
             risk.append(f'RSI {rsi:.1f}，动能已处于极端区间')
         if extension is not None and extension * sign >= 2:
@@ -436,6 +467,7 @@ def trend(frame, period, now):
     previous_bars = recent.iloc[-11:-1]
     support, resistance = float(previous_bars.l.min()), float(previous_bars.h.max())
     result['grade'] = _grade_candles(closed, duration, side, support, resistance)
+    result['wicks'] = candle_wicks(chart[-1])
     distance_5 = (last.c / recent.iloc[-6].c - 1) * 100
     shape = '收盘跌破支撑' if last.c < support else '收盘突破压力' if last.c > resistance else '收盘仍在区间'
     if last.l < support <= last.c:
@@ -467,15 +499,59 @@ def trend(frame, period, now):
     return result
 
 
+def _wick_behavior(technical, period):
+    data = technical.get(period, {})
+    chart = data.get('chart', [])
+    if data.get('side') in (None, 'missing') or len(chart) < 11:
+        return None
+    label = TIMEFRAMES[period][0]
+    previous_event = None
+    for index in range(max(10, len(chart) - 2), len(chart)):
+        bar = chart[index]
+        prior = chart[index - 10:index]
+        found = _wick_test(bar, min(c['l'] for c in prior), max(c['h'] for c in prior))
+        if not found:
+            continue
+        shadow, breakout, level, fraction = found
+        upper = shadow == 'upper'
+        next_bar = chart[index + 1] if index + 1 < len(chart) else None
+        body_edge = min(bar['o'], bar['c']) if upper else max(bar['o'], bar['c'])
+        confirmed = bool(breakout and next_bar and (next_bar['c'] < body_edge if upper else next_bar['c'] > body_edge))
+        if next_bar and not confirmed:
+            continue
+        kind, title = ('upper_rejection', '上影遇阻') if upper else ('lower_rejection', '下影获支撑')
+        if breakout:
+            kind, title = ('bull_trap', '疑似诱多形态') if upper else ('bear_trap', '疑似诱空形态')
+        price = bar['h'] if upper else bar['l']
+        boundary = '压力' if upper else '支撑'
+        shadow_name = '上影线' if upper else '下影线'
+        location = (f'{"越过" if upper else "跌破"}{boundary} {level:,.2f}' if breakout
+                    else f'接近{boundary} {level:,.2f}')
+        evidence = (f'{label}{shadow_name}占振幅 {fraction:.0%}，'
+                    f'{"最高" if upper else "最低"} {price:,.2f}，{location}，'
+                    f'收在 {bar["c"]:,.2f}。')
+        if confirmed:
+            evidence += f'后一根已收盘 K 线收在 {next_bar["c"]:,.2f}，越过前一根实体的{"下" if upper else "上"}沿。'
+        pattern = {
+            'kind': kind, 'label': title, 'evidence': evidence, 'period': period,
+            'at': bar.get('t'), 'price': price, 'confidence': 'confirmed' if confirmed else 'shape',
+        }
+        if confirmed:
+            previous_event = pattern
+        else:
+            return previous_event or pattern
+    return previous_event
+
+
 def market_patterns(result, technical):
     long = technical.get('week', {}).get('long')
     daily = technical.get('day', {})
     chart = daily.get('chart', [])
     patterns = []
-    flow = result.get('flow', {})
+    flow = result.get('flow', {}) if result.get('signal') not in ('risk', 'unpriced') else {}
 
-    def report(kind, label, explanation):
-        patterns.append({'kind': kind, 'label': label, 'evidence': explanation})
+    def report(kind, label, explanation, **details):
+        patterns.append({'kind': kind, 'label': label, 'evidence': explanation, **details})
 
     for hours in ('1', '24'):
         change = flow.get(hours, {})
@@ -487,14 +563,14 @@ def market_patterns(result, technical):
             break
 
     if long is None or daily.get('side') == 'missing' or len(chart) < 11:
+        patterns.extend(pattern for period in TIMEFRAMES if (pattern := _wick_behavior(technical, period)))
         return long, patterns
 
     prior = chart[-11:-1]
     last = chart[-1]
     support = min(bar['l'] for bar in prior)
     resistance = max(bar['h'] for bar in prior)
-    daily_range = last['h'] - last['l']
-    lower_wick = (min(last['o'], last['c']) - last['l']) / daily_range if daily_range > 0 else 0
+    lower_wick = (candle_wicks(last) or {}).get('lower', 0)
     shifts = flow.get('24', {})
     supply, demand = shifts.get('supply_pct'), shifts.get('demand_pct')
     quote_change = shifts.get('price_pct')
@@ -505,23 +581,37 @@ def market_patterns(result, technical):
     )
     if (position <= 30 and close_held and enough_shifts and supply <= -20 and demand >= 20
             and quote_change is not None and -2 <= quote_change <= 5):
-        report('accumulation', '低位承接迹象',
+        report('accumulation', '低位承接（疑似低吸）',
                f'价格位于 26 周区间的 {position:.0f}% 位置，日线支撑 {support:,.2f} 仍守住。'
-               f'约 {shifts["elapsed_hours"]:.1f} 小时内在售量 {supply:+.1f}%，求购量 {demand:+.1f}%，'
-               f'在售价 {quote_change:+.1f}%。')
+               f'约 {shifts["elapsed_hours"]:.1f} 小时内在售量 {supply:+.1f}%，近价求购量 {demand:+.1f}%，'
+               f'在售价 {quote_change:+.1f}%。', period='day', confidence='book')
+    elif position <= 30 and close_held and not enough_shifts:
+        hour = flow.get('1', {})
+        hour_supply, hour_demand, hour_price = (hour.get(k) for k in ('supply_pct', 'demand_pct', 'price_pct'))
+        if (None not in (hour_supply, hour_demand, hour_price)
+                and hour_supply <= -20 and hour.get('supply', 0) <= -MIN_STOCK
+                and hour_demand >= 20 and hour.get('demand', 0) >= MIN_STOCK and -2 <= hour_price <= 5):
+            report('accumulation_watch', '低位承接待确认',
+                   f'日线守住支撑 {support:,.2f}，约 {hour["elapsed_hours"]:.1f} 小时内'
+                   f'在售量 {hour_supply:+.1f}%，近价求购量 {hour_demand:+.1f}%，等待更长盘口窗口复核。',
+                   period='day', confidence='short_book')
     if long['score'] >= 55 and last['l'] <= .99 * support and last['c'] >= support and lower_wick >= .4:
-        report('shakeout', '下探后收回，类似洗盘形态',
+        report('shakeout', '下探后收回，疑似洗盘形态',
                f'日内低点 {last["l"]:,.2f} 跌破此前支撑 {support:,.2f}，收盘回到 {last["c"]:,.2f}，'
-               f'下影线占当日价格区间 {lower_wick:.0%}，长线结构分 {long["score"]:.1f}。')
+               f'下影线占当日价格区间 {lower_wick:.0%}，长线结构分 {long["score"]:.1f}。',
+               period='day', confidence='shape')
     if position >= 70 and last['h'] >= 1.01 * resistance and last['c'] < resistance:
         if enough_shifts and supply >= 20 and demand <= -20:
             report('distribution', '冲高回落并出现供给压力',
                    f'日内高点 {last["h"]:,.2f} 突破 {resistance:,.2f} 后收回至 {last["c"]:,.2f}，'
-                   f'约 {shifts["elapsed_hours"]:.1f} 小时内在售量 {supply:+.1f}%，求购量 {demand:+.1f}%。')
+                   f'约 {shifts["elapsed_hours"]:.1f} 小时内在售量 {supply:+.1f}%，近价求购量 {demand:+.1f}%。',
+                   period='day', confidence='book')
         else:
             report('failed_breakout', '高位突破回落',
                    f'价格位于 26 周区间的 {position:.0f}% 位置。日内高点 {last["h"]:,.2f} '
-                   f'越过此前压力 {resistance:,.2f}，收盘回到 {last["c"]:,.2f}。')
+                   f'越过此前压力 {resistance:,.2f}，收盘回到 {last["c"]:,.2f}。',
+                   period='day', confidence='shape')
+    patterns.extend(pattern for period in TIMEFRAMES if (pattern := _wick_behavior(technical, period)))
     return long, patterns
 
 
@@ -549,6 +639,13 @@ def early_entry_limit(technical, metric):
     if len(day) < 11 or not ceiling or not day[-1].get('ma5'):
         return None
     return min(ceiling, 1.03 * day[-1]['c'], 1.12 * day[-1]['ma5'])
+
+
+def _opposing_behavior(patterns, side):
+    kinds = ('distribution', 'failed_breakout') if side == 'buy' else ('accumulation', 'shakeout')
+    trap = 'bull_trap' if side == 'buy' else 'bear_trap'
+    return next((p for p in patterns if p['kind'] in kinds
+                 or (p['kind'] == trap and p.get('confidence') == 'confirmed')), None)
 
 
 def _combined_buy_score(result, base, now, *, early=False):
@@ -590,16 +687,18 @@ def confirm(result, technical, *, now=None):
         week_rule.update(side='buy', points=early[0], evidence=early[1])
     coverage, buy, sell = _totals(result['rules'])
     result.update(coverage=coverage, buy=buy, buy_raw=buy, sell=sell, technical=technical, long=long,
-                  patterns=patterns, buy_stage=None, buy_base=buy, buy_volume_points={})
+                  patterns=patterns, behavior_version=BEHAVIOR_VERSION, buy_stage=None,
+                  buy_base=buy, buy_volume_points={})
     if candidate is None:
         return result
+    opposing = _opposing_behavior(patterns, candidate)
     if early:
         score = _combined_buy_score(result, min(buy, EARLY_BUY_MAX), now, early=True)
         result.update(buy=score, buy_stage='early')
         metric = result['metrics']
         limit = early_entry_limit(technical, metric)
-        if any(p['kind'] in ('distribution', 'failed_breakout') for p in patterns):
-            result.update(signal='wait', reason='周线有企稳迹象，高位回落风险仍需复核。')
+        if opposing:
+            result.update(signal='wait', reason=f'周线有企稳迹象，同时出现{opposing["label"]}。等待价格重新确认。')
         elif limit is None or metric['ask'] > limit:
             price = (f'在售价 {metric["ask"]:,.2f} 高于试单限价 {limit:,.2f}。'
                      if limit is not None else '暂时算不出试单限价。')
@@ -625,12 +724,10 @@ def confirm(result, technical, *, now=None):
         result.update(signal='wait', reason='日线和周线未同时确认初筛方向。请查看各周期依据。')
     elif long is None:
         result.update(signal='wait', reason='长线周线样本不足，暂不确认买入或出手方向。')
-    elif candidate == 'buy' and (
-        long['score'] < 40 or any(p['kind'] in ('distribution', 'failed_breakout') for p in patterns)
-    ):
-        result.update(signal='wait', reason='长线结构偏弱或出现高位突破回落，等待风险解除。')
-    elif candidate == 'sell' and any(p['kind'] in ('accumulation', 'shakeout') for p in patterns):
-        result.update(signal='wait', reason='下跌方向遇到低位承接或下探收回的反向证据，先观察支撑。')
+    elif opposing:
+        result.update(signal='wait', reason=f'出现{opposing["label"]}，先复核支撑和压力。{opposing["evidence"]}')
+    elif candidate == 'buy' and long['score'] < 40:
+        result.update(signal='wait', reason='长线结构偏弱，等待周线修复。')
     elif not meets_action_score(candidate, coverage, score, sell, buy):
         minimum = BUY_SCORE_MIN if candidate == 'buy' else ACTION_SCORE_MIN
         direction_score, margin = (score, buy - sell) if candidate == 'buy' else (sell, sell - buy)
