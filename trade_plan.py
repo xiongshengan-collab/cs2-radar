@@ -142,6 +142,9 @@ def _buy_plan(score, fee, ask, ceiling, bid, support, resistance, budget, *, ear
         ],
         'quantity': count, 'price': cap, 'target': target, 'support': support, 'ready': count > 0,
         'net_bid': net_bid, 'exit_gap': cap - net_bid,
+        'resistance': resistance,
+        'support_return': _decimal(support) * (1 - fee) / cap - 1,
+        'resistance_return': _decimal(resistance) * (1 - fee) / cap - 1,
     }
 
 

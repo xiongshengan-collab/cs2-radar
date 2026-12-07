@@ -35,12 +35,37 @@ def _local_time(timestamp):
     return local.strftime('%m-%d %H:%M')
 
 
-def _technical_charts(technical, item):
+def _technical_charts(technical, item, rules):
+    by_period = {rule['name']: rule for rule in rules}
     for period, (label, _) in TIMEFRAMES.items():
         data = technical[period]
         st.markdown(f'**{label}** · {data["evidence"]}')
         if data.get('structure'):
             st.caption(data['structure'])
+        grade = data.get('grade')
+        if grade:
+            rule = by_period.get(label, {})
+            if data['side'] == 'neutral' and rule.get('side') == 'buy':
+                st.caption(f'企稳 {rule["points"]:.1f}/12 分 · {rule["evidence"]}')
+            elif data['side'] in ('buy', 'sell'):
+                st.caption(f'K 线 {grade["points"]}/20 分 · 均线结构 {grade["trend"]}/14 · '
+                           f'动能 {grade["momentum"]}/3 · 支撑压力 {grade["swing"]}/3')
+                notes = grade['momentum_notes'] + grade['swing_notes']
+                if notes:
+                    st.caption(' · '.join(notes))
+            values = []
+            if grade['rsi'] is not None:
+                values.append(f'RSI14 {grade["rsi"]:.1f}')
+            if grade['hist'] is not None:
+                values.append(f'MACD 柱 {grade["hist"]:+.2f}')
+            if grade['extension'] is not None:
+                values.append(f'距 MA5 {grade["extension"]:+.1f} 倍 ATR')
+            if values:
+                st.caption(' · '.join(values))
+            if grade['risk']:
+                st.caption(' · '.join(grade['risk']) + f' · 动能与形态额外分回收 {grade["brake"]} 分。')
+        elif data['side'] != 'missing':
+            st.caption('用上方复核按钮更新这档报价与日周线，可查看细分评分。')
         if data.get('source'):
             st.caption(f'数据来源 · {data["source"]}')
         if not data['chart']:
@@ -52,6 +77,9 @@ def _technical_charts(technical, item):
         ))
         chart.add_scatter(x=shown, y=frame.ma5, name='MA5', mode='lines')
         chart.add_scatter(x=shown, y=frame.ma20, name='MA20', mode='lines')
+        if grade and grade['support'] < grade['resistance']:
+            chart.add_hline(y=grade['support'], line_dash='dot', opacity=.45, annotation_text='近 10 期支撑')
+            chart.add_hline(y=grade['resistance'], line_dash='dot', opacity=.45, annotation_text='近 10 期压力')
         chart.update_layout(xaxis_title='北京时间', xaxis_rangeslider_visible=False, height=340)
         st.plotly_chart(chart, key=f'market_{period}_{item}')
 
@@ -212,7 +240,7 @@ def _reason_card(row, current_run, key, position):
             elif 'pressure' in kinds:
                 st.info('供给压力与日周线偏弱一致，持仓下一步核对可交易数量和扣费价格。'
                         if daily == weekly == 'sell' else '盘口出现供给压力，日周线尚未共同转弱，继续观察压力位。')
-        _technical_charts(technical, row['item'])
+        _technical_charts(technical, row['item'], row['rules'])
 
 
 def _set_detail(view_key, item):

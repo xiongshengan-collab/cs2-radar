@@ -215,6 +215,11 @@ def indicators(frame):
     gain = _wilder(gains, 14)
     loss = _wilder(losses, 14)
     frame['RSI'] = (100 * gain / (gain + loss)).mask((gain == 0) & (loss == 0), 50)
+    previous_close = close.shift()
+    true_range = pd.concat([
+        frame['h'] - frame['l'], (frame['h'] - previous_close).abs(), (frame['l'] - previous_close).abs(),
+    ], axis=1).max(axis=1)
+    frame['ATR14'] = _wilder(true_range, 14)
 
     low = frame['l'].rolling(9).min()
     high = frame['h'].rolling(9).max()

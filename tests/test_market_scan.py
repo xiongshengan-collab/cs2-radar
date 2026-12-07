@@ -122,9 +122,11 @@ class MarketSignalTests(unittest.TestCase):
         weekly = trend(technical_points(7, True, end), 'week', NOW) | {'strength': 12}
         self.assertIn('近 5 根', daily['structure'])
         self.assertEqual(confirm(reviewed, {'day': daily, 'week': weekly | {'side': 'neutral'}})['signal'], 'wait')
-        self.assertEqual(confirm(reviewed, {'day': daily, 'week': weekly})['signal'], 'buy')
-        self.assertLess(reviewed['buy_raw'], BUY_SCORE_MIN)
-        self.assertEqual(reviewed['buy'], BUY_SCORE_MIN)
+        self.assertEqual(confirm(reviewed, {'day': daily, 'week': weekly})['signal'], 'wait')
+        closer = assess(quotes(book(ask=90, demand=45, bid=89), now=NOW), 'YOUPIN', pd.DataFrame(), .025)
+        self.assertEqual(confirm(closer, {'day': daily, 'week': weekly})['signal'], 'buy')
+        self.assertLess(closer['buy_raw'], BUY_SCORE_MIN)
+        self.assertEqual(closer['buy'], BUY_SCORE_MIN)
 
     def test_far_bid_cannot_use_reported_demand_or_create_a_buy_watch(self):
         distant = assess(quotes(book(ask=94, demand=60, bid=88), now=NOW), 'YOUPIN', pd.DataFrame(), .025)
@@ -137,7 +139,7 @@ class MarketSignalTests(unittest.TestCase):
         self.assertEqual(near.demand_ratio, .2)
 
     def test_early_trial_accepts_weekly_stabilization_and_limits_exposure(self):
-        result = assess(quotes(book(ask=94, demand=26, bid=92), now=NOW), 'YOUPIN', pd.DataFrame(), .025)
+        result = assess(quotes(book(ask=90, demand=26, bid=89), now=NOW), 'YOUPIN', pd.DataFrame(), .025)
         end = pd.Timestamp('2026-12-06', tz='Asia/Shanghai')
         day = trend(technical_points(1, True, end), 'day', NOW) | {'strength': 12}
         week = trend(technical_points(7, True, end), 'week', NOW)
@@ -200,7 +202,7 @@ class MarketSignalTests(unittest.TestCase):
             self.assertEqual(scan.standings(run_id, 'watch'), [])
 
     def test_sell_still_needs_both_periods_and_insufficient_data_can_block_it(self):
-        reviewed = assess(quotes(book(ask=110, demand=5, bid=108), now=NOW), 'YOUPIN', pd.DataFrame(), .025)
+        reviewed = assess(quotes(book(ask=111, demand=5, bid=109), now=NOW), 'YOUPIN', pd.DataFrame(), .025)
         self.assertEqual(reviewed['candidate'], 'sell')
         end = pd.Timestamp('2026-12-06', tz='Asia/Shanghai')
         daily = trend(technical_points(1, False, end), 'day', NOW)
@@ -210,6 +212,20 @@ class MarketSignalTests(unittest.TestCase):
         weekly = trend(weekly_frame, 'week', NOW)
         self.assertEqual(confirm(reviewed, {'day': daily, 'week': weekly})['signal'], 'sell')
         self.assertIn('已持有', reviewed['reason'])
+
+    def test_breakout_grade_limits_bonus_when_price_is_extended(self):
+        end = pd.Timestamp('2026-12-06', tz='Asia/Shanghai')
+        history = candles({'points': [
+            {'timestamp': int((end - pd.Timedelta(days=43 - i)).timestamp()),
+             'open': price, 'close': price, 'high': price + 1, 'low': price - 1}
+            for i, price in enumerate([100 + i * .2 for i in range(43)] + [127])
+        ]})
+        result = trend(history, 'day', NOW)
+        grade = result['grade']
+        self.assertEqual((result['side'], grade['trend'], grade['swing']), ('buy', 14, 3))
+        self.assertGreater(grade['extension'], 2)
+        self.assertGreater(grade['brake'], 0)
+        self.assertEqual(grade['points'], 17)
 
     def test_risk_does_not_discard_reported_counts_or_trigger_a_buy(self):
         risk = assess(quotes(book(ask=95, demand=30, bid=99), now=NOW), 'YOUPIN', pd.DataFrame(), .025)

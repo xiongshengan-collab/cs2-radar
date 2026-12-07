@@ -39,6 +39,11 @@ def show_trade_plan(row, position, namespace):
         if row['signal'] == 'buy':
             st.caption(f'按目前求购价扣费，每件估算到手 ¥{plan["net_bid"]:,.2f}，'
                        f'比计划入场价低 ¥{plan["exit_gap"]:,.2f}。解锁时请按新盘口重算。')
+            with st.expander('支撑压力与扣费情景'):
+                st.write(f'日线近 10 期支撑 ¥{plan["support"]:,.2f}，压力 ¥{plan["resistance"]:,.2f}。')
+                st.caption(f'按限价入场并假设随后能在支撑或压力价卖出，扣费后分别约 '
+                           f'{plan["support_return"]:+.1%} 和 {plan["resistance_return"]:+.1%}。'
+                           '实际卖出取决于可交易时间和届时盘口。')
         for index, step in enumerate(plan['steps'], start=1):
             st.markdown(f'{index}. {step}')
         st.caption('金额按当前费率估算。平台额外费用计入实际成本，收益目标随新报价复核。')

@@ -3,7 +3,7 @@ from statistics import median
 import pandas as pd
 
 from market_volume import buy_volume_points, early_volume_conflict
-from radar_core import flow_changes
+from radar_core import MAX_EFFECTIVE_SPREAD, flow_changes, indicators
 
 REFERENCE_PLATFORMS = ('BUFF', 'YOUPIN', 'C5')
 SIGNALS = {
@@ -252,7 +252,11 @@ def assess(frame, platform, history_frame, fee):
         reason = liquidity[0]
     elif bid is None or demand is None:
         signal = 'incomplete'
-        reason = '缺少可用的近价求购。需要有效求购价及数量，且求购价距最低在售价不超过 5%。'
+        if bid is not None and spread is not None:
+            reason = (f'在售价 {ask:,.2f}，接口求购价 {bid:,.2f}，相差 {spread:.1f}%。'
+                      f'等待价差回到 {MAX_EFFECTIVE_SPREAD}% 以内并有可验证的求购数量。')
+        else:
+            reason = f'需要有效求购价和数量，且求购价距最低在售价在 {MAX_EFFECTIVE_SPREAD}% 以内。'
     elif buy_setup or (directional and leading == 'sell'):
         signal, candidate = 'review', 'sell' if directional and leading == 'sell' else 'buy'
         evidence = [rule['evidence'] for rule in rules if rule['side'] == candidate]
@@ -329,6 +333,62 @@ def closed_klines(frame, period, now):
     return closed.drop_duplicates('bucket', keep='last'), anchor, duration
 
 
+def _grade_candles(closed, duration, side, support, resistance):
+    segments = closed.bucket.diff().ne(duration).cumsum()
+    continuous = closed.loc[segments.eq(segments.iloc[-1])]
+    enriched = indicators(continuous)
+    last, previous = enriched.iloc[-1], enriched.iloc[-2]
+    rsi = float(last.RSI) if pd.notna(last.RSI) else None
+    hist = float(last.HIST) if pd.notna(last.HIST) else None
+    prior_hist = float(previous.HIST) if pd.notna(previous.HIST) else None
+    atr = float(last.ATR14) if pd.notna(last.ATR14) and last.ATR14 > 0 else None
+    extension = float((last.c - last.MA5) / atr) if atr else None
+    momentum = swing = brake = 0
+    trend_points = 0
+    momentum_notes, swing_notes, risk = [], [], []
+    if side in ('buy', 'sell'):
+        trend_points = 14
+        bullish = side == 'buy'
+        sign = 1 if bullish else -1
+        if hist is not None:
+            if hist * sign > 0:
+                momentum += 1
+                momentum_notes.append('MACD 柱与趋势同向')
+                if prior_hist is not None and (hist - prior_hist) * sign > 0:
+                    momentum += 1
+                    momentum_notes.append('同向动能扩大')
+            else:
+                momentum_notes.append('MACD 柱尚未支持当前方向')
+        else:
+            momentum_notes.append('MACD 柱样本不足')
+        if rsi is not None and (52 <= rsi <= 75 if bullish else 25 <= rsi <= 48):
+            momentum += 1
+            momentum_notes.append('RSI 处于本方向的温和区间')
+        elif rsi is not None:
+            momentum_notes.append('RSI 未进入本方向的温和区间')
+
+        recent, earlier = continuous.iloc[-3:], continuous.iloc[-6:-3]
+        moving = recent.l.min() > earlier.l.min() if bullish else recent.h.max() < earlier.h.max()
+        if moving:
+            swing += 1
+            swing_notes.append('近三期低点抬高' if bullish else '近三期高点下移')
+        if (last.c > resistance if bullish else last.c < support):
+            swing += 2
+            swing_notes.append('收盘突破近十期压力' if bullish else '收盘跌破近十期支撑')
+        if rsi is not None and (rsi >= 80 if bullish else rsi <= 20):
+            risk.append(f'RSI {rsi:.1f}，动能已处于极端区间')
+        if extension is not None and extension * sign >= 2:
+            risk.append(f'收盘距 MA5 已达 {abs(extension):.1f} 倍 ATR')
+        if risk:
+            brake = max(0, momentum + swing - 3)
+    return {
+        'points': trend_points + momentum + swing - brake, 'trend': trend_points, 'momentum': momentum,
+        'swing': swing, 'brake': brake, 'support': support, 'resistance': resistance,
+        'rsi': rsi, 'hist': hist, 'atr': atr, 'extension': extension, 'risk': risk,
+        'momentum_notes': momentum_notes, 'swing_notes': swing_notes,
+    }
+
+
 def trend(frame, period, now):
     label, _ = TIMEFRAMES[period]
     closed, anchor, duration = closed_klines(frame, period, now)
@@ -359,6 +419,7 @@ def trend(frame, period, now):
     result = {'side': side, 'evidence': evidence, 'chart': chart, 'strength': abs(distance)}
     previous_bars = recent.iloc[-11:-1]
     support, resistance = float(previous_bars.l.min()), float(previous_bars.h.max())
+    result['grade'] = _grade_candles(closed, duration, side, support, resistance)
     distance_5 = (last.c / recent.iloc[-6].c - 1) * 100
     shape = '收盘跌破支撑' if last.c < support else '收盘突破压力' if last.c > resistance else '收盘仍在区间'
     if last.l < support <= last.c:
@@ -496,7 +557,15 @@ def confirm(result, technical, *, now=None):
         observed = technical[period]
         side = observed['side']
         points = _points(rule['weight'], observed.get('strength', 0), 0, 12, .65) if side in ('buy', 'sell') else 0.
-        rule.update(side=side, evidence=observed['evidence'], points=points)
+        evidence = observed['evidence']
+        grade = observed.get('grade')
+        if grade and side in ('buy', 'sell'):
+            points = grade['points']
+            evidence += (f'趋势结构 {grade["trend"]} 分，动能 {grade["momentum"]} 分，'
+                         f'支撑压力 {grade["swing"]} 分。')
+            if grade['brake']:
+                evidence += f'短期拉伸扣回 {grade["brake"]} 分。'
+        rule.update(side=side, evidence=evidence, points=points)
     long, patterns = market_patterns(result, technical)
     candidate = result['candidate']
     early = early_week_evidence(technical, long) if candidate == 'buy' and result.get('buy_setup') else None
@@ -516,12 +585,14 @@ def confirm(result, technical, *, now=None):
         if any(p['kind'] in ('distribution', 'failed_breakout') for p in patterns):
             result.update(signal='wait', reason='周线有企稳迹象，高位回落风险仍需复核。')
         elif limit is None or metric['ask'] > limit:
-            result.update(signal='wait', reason='周线有企稳迹象，当前在售价超过试单限价。等报价回到限价内。')
+            price = (f'在售价 {metric["ask"]:,.2f} 高于试单限价 {limit:,.2f}。'
+                     if limit is not None else '暂时算不出试单限价。')
+            result.update(signal='wait', reason=f'周线有企稳迹象，{price}')
         elif now is not None and early_volume_conflict(result.get('volume_check'), now):
             result.update(signal='wait', reason='成交方向出现放量下跌，先观察日周线能否守住支撑。')
         elif not meets_action_score(candidate, coverage, score, sell, buy, 'early'):
-            result.update(signal='wait', reason=f'周线有企稳迹象，试单需要 {EARLY_BUY_MIN} 分、'
-                          f'覆盖至少 {ACTION_COVERAGE_MIN} 分、领先至少 {ACTION_MARGIN_MIN} 分。')
+            result.update(signal='wait', reason=f'周线有企稳迹象。买入分 {score:.1f}/{EARLY_BUY_MIN}，'
+                          f'覆盖 {coverage}/{ACTION_COVERAGE_MIN}，领先分 {buy - sell:.1f}/{ACTION_MARGIN_MIN}。')
         else:
             result.update(signal='buy',
                           reason=f'日线偏强，{early[1]} 试单限价 {limit:,.2f}。'
@@ -546,8 +617,9 @@ def confirm(result, technical, *, now=None):
         result.update(signal='wait', reason='下跌方向遇到低位承接或下探收回的反向证据，先观察支撑。')
     elif not meets_action_score(candidate, coverage, score, sell, buy):
         minimum = BUY_SCORE_MIN if candidate == 'buy' else ACTION_SCORE_MIN
-        result.update(signal='wait', reason=f'方向已确认。当前得分、覆盖或领先分差未同时达到 '
-                      f'{minimum}、{ACTION_COVERAGE_MIN}、{ACTION_MARGIN_MIN} 分。')
+        direction_score, margin = (score, buy - sell) if candidate == 'buy' else (sell, sell - buy)
+        result.update(signal='wait', reason=f'方向已确认。方向分 {direction_score:.1f}/{minimum}，'
+                      f'覆盖 {coverage}/{ACTION_COVERAGE_MIN}，领先分 {margin:.1f}/{ACTION_MARGIN_MIN}。')
     else:
         order_side = result['metrics']
         evidence = ' '.join(rule['evidence'] for rule in result['rules'] if rule['side'] == candidate
