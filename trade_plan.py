@@ -2,6 +2,7 @@ from decimal import Decimal, ROUND_DOWN, ROUND_UP
 
 from market_population import POPULATION_MAX, POPULATION_MIN, POPULATION_TTL
 from market_signals import ACTION_QUOTE_AGE, MIN_STOCK, TIMEFRAMES, meets_action_score
+from market_volume import volume_blocks
 from radar_core import MAX_EFFECTIVE_SPREAD
 
 BUY_STRONG = 75
@@ -39,6 +40,8 @@ def trade_plan(row, now, *, budget=None, holding=0, sellable=0, average_cost=Non
     technical, long = row.get('technical') or {}, row.get('long')
     if not long or any(technical.get(period, {}).get('side') != side for period in TIMEFRAMES):
         return _blocked('需要用已收盘的日线和周线确认方向，并取得长线样本。')
+    if volume_blocks(row.get('volume_check'), side, now):
+        return _blocked('Skinport 的近 24 小时与近 7 天均有和 K 线相反的放量成交，先复核原方向。')
     day = technical['day'].get('chart', [])
     if len(day) < 11:
         return _blocked('需要最近 11 根已收盘日线，才能给出支撑和取消条件。')

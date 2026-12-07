@@ -19,6 +19,7 @@ from market_population import (
 from market_signals import (
     ACTION_QUOTE_AGE, BUY_SCORE_MIN, TIMEFRAMES, assess, confirm, market_patterns, reclassify_risk, trend,
 )
+from market_volume import SALES_BATCH, SALES_SCHEMA, SALES_TTL, read_sales, refresh_sales, volume_check
 from names_zh import WEARS, is_stattrak, non_stattrak_sql
 from radar_core import QUOTE_MAX_AGE, candles, db, history, quotes, save, snapshot_rows, write_snapshots
 from steam_mcp import MCPError, call, call_klines
@@ -99,7 +100,7 @@ def _connect():
     connection = db()
     connection.row_factory = sqlite3.Row
     try:
-        connection.executescript(SCHEMA + ALERT_SCHEMA)
+        connection.executescript(SCHEMA + ALERT_SCHEMA + SALES_SCHEMA)
     except sqlite3.Error:
         connection.close()
         raise
@@ -157,11 +158,12 @@ def progress(platform):
 
 
 def standings(run_id, signal, include_old=False, term='', min_buy=BUY_SCORE_MIN):
+    now = time.time()
     filters = [
         'l.platform=(SELECT platform FROM market_runs WHERE id=?)',
         'p.fetched_at>=?', 'p.copies BETWEEN ? AND ?', non_stattrak_sql('m.item'),
     ]
-    params = [run_id, time.time() - POPULATION_TTL, POPULATION_MIN, POPULATION_MAX]
+    params = [run_id, now - POPULATION_TTL, POPULATION_MIN, POPULATION_MAX]
     if signal == 'patterns':
         filters.append('l.patterns>0')
     elif signal == 'watch':
@@ -175,7 +177,7 @@ def standings(run_id, signal, include_old=False, term='', min_buy=BUY_SCORE_MIN)
     if not include_old and signal != 'unpriced':
         filters.append('m.quote_at>=?')
         max_age = ACTION_QUOTE_AGE if signal in ('buy', 'sell', 'watch') else QUOTE_MAX_AGE
-        params.append(time.time() - max_age)
+        params.append(now - max_age)
     if term.strip():
         filters.append('(instr(lower(m.item), lower(?))>0 OR instr(m.label, ?)>0)')
         params.extend([term.strip(), term.strip()])
@@ -185,17 +187,53 @@ def standings(run_id, signal, include_old=False, term='', min_buy=BUY_SCORE_MIN)
     }.get(signal, 'risks DESC, MAX(COALESCE(buy,0), COALESCE(sell,0)) DESC')
     with closing(_connect()) as connection:
         rows = connection.execute(
-            f'SELECT m.run_id,m.item,m.label,m.detail,r.fee,p.copies,p.fetched_at,h.holders FROM market_latest l '
+            f'SELECT m.run_id,m.item,m.label,m.detail,r.fee,p.copies,p.fetched_at,h.holders,'
+            f's.fetched_at AS sales_at,s.versions AS sales_versions FROM market_latest l '
             f'JOIN market_items m ON m.run_id=l.run_id AND m.item=l.item '
             f'JOIN market_population p ON p.item=m.item '
             f'LEFT JOIN market_holders h ON h.item=p.item AND h.fetched_at>=p.fetched_at '
+            f'LEFT JOIN skinport_sales s ON s.item=m.item '
             f'JOIN market_runs r ON r.id=m.run_id WHERE {" AND ".join(filters)} '
             f'ORDER BY {order}, m.quote_at DESC, m.item LIMIT 100', params,
         ).fetchall()
-    return [dict(
+    return [dict(_review_with_volume(row, now),
         item=row['item'], label=row['label'], round_id=row['run_id'], fee=row['fee'],
-        population=row['copies'], population_at=row['fetched_at'], holders=row['holders'], **json.loads(row['detail']),
+        population=row['copies'], population_at=row['fetched_at'], holders=row['holders'],
     ) for row in rows]
+
+
+def _review_with_volume(row, now):
+    detail = json.loads(row['detail'])
+    detail['volume_check'] = volume_check(
+        detail.get('technical'), row['sales_at'], json.loads(row['sales_versions'] or '[]'), now,
+    )
+    return detail
+
+
+def _refresh_priority_sales(platform):
+    now = time.time()
+    try:
+        with closing(_connect()) as connection:
+            rows = connection.execute(
+                f"""WITH focus AS (
+                    SELECT e.item,e.quote_at,CASE WHEN e.kind IN ('support','pressure') THEN 0 ELSE 2 END AS priority
+                    FROM market_supply_events e WHERE e.platform=? AND e.quote_at>=? AND e.kind!='unverified'
+                    UNION ALL
+                    SELECT l.item,m.quote_at,1 FROM market_latest l
+                    JOIN market_items m ON m.run_id=l.run_id AND m.item=l.item
+                    WHERE l.platform=? AND m.quote_at>=? AND
+                    (m.signal IN ('buy','sell') OR json_extract(m.detail,'$.buy_setup')=1)
+                )
+                SELECT f.item FROM focus f LEFT JOIN skinport_sales s ON s.item=f.item
+                WHERE (s.fetched_at IS NULL OR s.fetched_at<?) AND instr(f.item,',')=0
+                AND {non_stattrak_sql('f.item')}
+                GROUP BY f.item ORDER BY MIN(f.priority),MAX(f.quote_at) DESC,f.item LIMIT ?""",
+                (platform, now - 2 * 3600, platform, now - ACTION_QUOTE_AGE, now - SALES_TTL, SALES_BATCH),
+            ).fetchall()
+        if rows:
+            refresh_sales([row['item'] for row in rows])
+    except sqlite3.Error:
+        logging.getLogger(__name__).warning('本次成交量采集暂无法访问数据库。')
 
 
 def supply_observations(platform, hours, since, *, term='', item=None):
@@ -245,23 +283,27 @@ def position_results(items):
     if not names:
         return {}
     chosen = {}
+    now = time.time()
     with closing(_connect()) as connection:
         for start in range(0, len(names), 400):
             batch = names[start:start + 400]
             placeholders = ','.join('(?)' for _ in batch)
             rows = connection.execute(
                 f"""WITH held(item) AS (VALUES {placeholders})
-                    SELECT l.item,l.platform,r.fee,m.detail,p.copies,p.fetched_at,r.started_at AS observed_at,0 AS exact
+                    SELECT l.item,l.platform,r.fee,m.detail,p.copies,p.fetched_at,r.started_at AS observed_at,0 AS exact,
+                           s.fetched_at AS sales_at,s.versions AS sales_versions
                     FROM held h JOIN market_latest l ON l.item=h.item
                     JOIN market_items m ON m.run_id=l.run_id AND m.item=l.item
                     JOIN market_runs r ON r.id=m.run_id LEFT JOIN market_population p ON p.item=l.item
+                    LEFT JOIN skinport_sales s ON s.item=l.item
                     UNION ALL
-                    SELECT w.item,w.platform,w.fee,w.detail,p.copies,p.fetched_at,w.observed_at,1
+                    SELECT w.item,w.platform,w.fee,w.detail,p.copies,p.fetched_at,w.observed_at,1,s.fetched_at,s.versions
                     FROM held h JOIN market_position_reviews w ON w.item=h.item
-                    LEFT JOIN market_population p ON p.item=w.item""", batch,
+                    LEFT JOIN market_population p ON p.item=w.item
+                    LEFT JOIN skinport_sales s ON s.item=w.item""", batch,
             )
             for row in rows:
-                detail = json.loads(row['detail'])
+                detail = _review_with_volume(row, now)
                 observed_at = row['observed_at'] if row['exact'] else _observation_time(detail, row['observed_at'])
                 rank = (observed_at, row['exact'])
                 key = (row['item'], row['platform'])
@@ -734,9 +776,13 @@ def inspect_item(key, name, platform, fee):
         except SteamOpenError as exc:
             raise MCPError(str(exc), retryable=exc.retryable or exc.rate_limited) from None
     if result['rules']:
-        return confirm(result, technical)
-    long, patterns = market_patterns(result, technical)
-    return dict(result, technical=technical, long=long, patterns=patterns)
+        confirm(result, technical)
+    else:
+        long, patterns = market_patterns(result, technical)
+        result.update(technical=technical, long=long, patterns=patterns)
+    fetched_at, versions = read_sales(name)
+    result['volume_check'] = volume_check(technical, fetched_at, versions, time.time())
+    return result
 
 
 def _pending_reviews(run_id, limit):
@@ -771,13 +817,19 @@ def _commit_review(run_id, owner, item, result):
             )
             if result['signal'] == 'buy':
                 inputs = connection.execute(
-                    """SELECT r.platform,r.fee,m.label,p.copies AS population,p.fetched_at AS population_at
+                    """SELECT r.platform,r.fee,m.label,p.copies AS population,p.fetched_at AS population_at,
+                              s.fetched_at AS sales_at,s.versions AS sales_versions
                        FROM market_items m JOIN market_runs r ON r.id=m.run_id
                        JOIN market_population p ON p.item=m.item
+                       LEFT JOIN skinport_sales s ON s.item=m.item
                        WHERE r.id=? AND m.item=?""", (run_id, item),
                 ).fetchone()
                 if inputs is not None:
-                    record_buy_alert(connection, dict(result, item=item, **dict(inputs)), time.time())
+                    fields = dict(inputs)
+                    now = time.time()
+                    check = volume_check(result.get('technical'), fields.pop('sales_at'),
+                                         json.loads(fields.pop('sales_versions') or '[]'), now)
+                    record_buy_alert(connection, dict(result, item=item, **fields, volume_check=check), now)
 
 
 def _retry_batch(run_id, owner, message, delay):
@@ -901,6 +953,7 @@ def _run(key, run_id, owner, *, until=None):
             alert_check_at = 0
             holding_check_at = 0
             population_ready_at = 0
+            sales_check_at = 0
             robots = None
             while until is None or time.monotonic() < until:
                 run, names, delay = _reserve_batch(run_id, owner)
@@ -913,6 +966,9 @@ def _run(key, run_id, owner, *, until=None):
                         logging.getLogger(__name__).warning('暂时无法写入推送状态。')
                     alert_check_at = time.time() + 15
                 if not names:
+                    if time.monotonic() >= sales_check_at:
+                        threading.Thread(target=_refresh_priority_sales, args=(run['platform'],), daemon=True).start()
+                        sales_check_at = time.monotonic() + 90
                     if time.time() >= holding_check_at:
                         _check_holding(key, run['platform'], run['fee'])
                         holding_check_at = time.time() + 30

@@ -5,3 +5,4 @@ requests>=2.31,<3
 plotly>=5,<7
 mcp>=1.12,<2
 httpx>=0.27.1,<1
+Brotli>=1.1,<2

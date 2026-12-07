@@ -55,6 +55,21 @@ class AlertReliabilityTests(unittest.TestCase):
         self.assertFalse(alerts.latest_alerts()[0]['is_current'])
         self.assertIsNone(alerts._claim(self.now))
 
+    def test_latest_volume_conflict_reaches_existing_signal_and_alert(self):
+        self.assertTrue(self.record(76))
+        opposed = [{
+            'version': None, 'windows': {
+                '24h': {'volume': 30, 'median': 85},
+                '7d': {'volume': 90, 'median': 90},
+                '30d': {'volume': 180, 'median': 100},
+            },
+        }]
+        with self.connection:
+            self.connection.execute('INSERT INTO skinport_sales VALUES (?,?,?)', (ITEM, self.now, json.dumps(opposed)))
+        board = scan.standings(self.run_id, 'buy')[0]
+        self.assertEqual(board['volume_check']['blocked_side'], 'buy')
+        self.assertFalse(alerts.latest_alerts()[0]['is_current'])
+
     def test_stattrak_legacy_queue_and_alert_are_ignored(self):
         dark_gun = f'StatTrak™ {ITEM}'
         dark_knife = '★ StatTrak™ Karambit | Fade (Factory New)'

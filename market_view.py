@@ -15,6 +15,8 @@ from market_signals import (
     ACTION_COVERAGE_MIN, ACTION_MARGIN_MIN, ACTION_QUOTE_AGE, ACTION_SCORE_MIN,
     BUY_SCORE_MIN, SIGNALS, SUPPLY_STATES, SUPPLY_WINDOWS, TIMEFRAMES, meets_action_score,
 )
+from market_volume import volume_blocks
+from market_volume_view import show_volume
 from radar_core import QUOTE_MAX_AGE
 from steam_mcp import MCPError
 from trade_plan import BUY_STRONG, trade_plan
@@ -59,6 +61,8 @@ def _judgment(row, now):
             return '需复核报价'
         if not meets_action_score(row['signal'], row['coverage'], row['buy'], row['sell'], row.get('buy_raw')):
             return SIGNALS['wait']
+        if volume_blocks(row.get('volume_check'), row['signal'], now):
+            return '量价分歧复核'
     if (row.get('buy_setup') and row['signal'] in ('wait', 'review') and row['quote_at'] is not None
             and now - row['quote_at'] <= ACTION_QUOTE_AGE):
         return '折价观察'
@@ -128,6 +132,7 @@ def _reason_card(row, current_run, key, position):
         st.caption(f'手动复核于 {_local_time(cached["checked"])}（北京时间）。')
     if row['quote_at'] is not None and time.time() - row['quote_at'] > QUOTE_MAX_AGE:
         st.warning('此报价已过期，以下分数仅供回看。')
+    row = dict(row, volume_check=show_volume(row['item'], 'market', row.get('technical')))
     st.write(f'**{_judgment(row, time.time())}** · {row["reason"]}')
     show_trade_plan(row, position, f'market_plan_{current_run["platform"]}_{row["item"]}')
     for flag in row['flags']:
@@ -195,7 +200,6 @@ def _reason_card(row, current_run, key, position):
             elif 'pressure' in kinds:
                 st.info('供给压力与日周线偏弱一致，持仓下一步核对可交易数量和扣费价格。'
                         if daily == weekly == 'sell' else '盘口出现供给压力，日周线尚未共同转弱，继续观察压力位。')
-        st.caption('SteamDT 日线和周线仅提供价格。实际成交量暂无可用数据。')
         _technical_charts(technical, row['item'])
 
 
@@ -235,6 +239,8 @@ def _candidate_cards(rows, now, view_key, positions):
                         labels = [f'{label}{TREND_LABELS[trends.get(period, {}).get("side", "missing")]}'
                                   for period, (label, _) in TIMEFRAMES.items()]
                         st.caption(f'参考限价 ¥{metric["buy_ceiling"]:,.2f} · ' + ' · '.join(labels))
+                if row.get('volume_check'):
+                    st.caption(row['volume_check']['label'])
                 st.caption(f'在售 {ask} · 求购 {bid} · 报价 {_local_time(row["quote_at"])}')
                 held = positions.get(row['item'], {}).get('quantity', 0)
                 if held:
@@ -296,6 +302,7 @@ def _comparison_table(rows, now, view_key):
             '有效' if row['quote_at'] >= cutoff else '已过期'
         ) if row['quote_at'] is not None else '报价不足',
         '买入分': row['buy'], '出手分': row['sell'], '覆盖分 / 100': row['coverage'],
+        '量价结论': row['volume_check']['label'] if row.get('volume_check') else None,
         '存世量': row['population'], '长线分': row['long']['score'] if row.get('long') else None,
         '盘面迹象': '、'.join(pattern['label'] for pattern in row.get('patterns', [])),
         '在售价': row['metrics'].get('ask'), '接口在售量': row['metrics'].get('raw_supply'),

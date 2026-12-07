@@ -1,3 +1,4 @@
+import json
 import logging
 import os
 import re
@@ -13,6 +14,7 @@ import httpx
 
 from market_population import POPULATION_MAX, POPULATION_MIN, POPULATION_TTL
 from market_signals import ACTION_QUOTE_AGE
+from market_volume import SALES_SCHEMA, volume_blocks, volume_check
 from names_zh import is_stattrak, non_stattrak_sql
 from radar_core import db
 from steam_watch import monitored_positions
@@ -65,7 +67,7 @@ def _db():
     connection = db()
     connection.row_factory = sqlite3.Row
     try:
-        connection.executescript(SCHEMA)
+        connection.executescript(SCHEMA + SALES_SCHEMA)
     except sqlite3.Error:
         connection.close()
         raise
@@ -105,13 +107,24 @@ def record_buy_alert(connection, row, now):
 
 
 def latest_alerts():
+    now = time.time()
     with closing(_db()) as connection:
         if not connection.execute(f"SELECT 1 FROM market_alerts WHERE {non_stattrak_sql('item')} LIMIT 1").fetchone():
             return []
-        return [dict(row) for row in connection.execute(
-            f'SELECT a.*, EXISTS(SELECT 1 {LIVE_OBSERVATION}) AS is_current '
-            f"FROM market_alerts a WHERE {non_stattrak_sql('a.item')} ORDER BY a.id DESC LIMIT 30", _bounds(time.time()),
-        )]
+        rows = connection.execute(
+            f'SELECT a.*, (SELECT m.detail {LIVE_OBSERVATION}) AS live_detail,s.fetched_at,s.versions '
+            f"FROM market_alerts a LEFT JOIN skinport_sales s ON s.item=a.item "
+            f"WHERE {non_stattrak_sql('a.item')} ORDER BY a.id DESC LIMIT 30", _bounds(now),
+        ).fetchall()
+    output = []
+    for row in rows:
+        alert = dict(row)
+        detail = alert.pop('live_detail')
+        technical = json.loads(detail).get('technical') if detail else None
+        check = volume_check(technical, alert.pop('fetched_at'), json.loads(alert.pop('versions') or '[]'), now)
+        alert['is_current'] = detail is not None and not volume_blocks(check, 'buy', now)
+        output.append(alert)
+    return output
 
 
 def latest_exit_alerts():

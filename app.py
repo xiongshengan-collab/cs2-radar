@@ -2,6 +2,7 @@ import hmac
 import json
 import os
 import sqlite3
+import time
 from pathlib import Path
 
 import pandas as pd
@@ -11,7 +12,9 @@ import streamlit as st
 from dashboard_view import show_alert_status, show_alerts, show_brand, show_navigation, show_public_inventory, show_style
 from inventory_view import purchase_form, show_inventory
 from market_overview_view import show_market_overview
+from market_signals import trend
 from market_view import show_market_scan
+from market_volume_view import show_volume
 from names_zh import DEFAULT_ITEM, extract, resolve, search_candidates, zh
 from radar_core import broad_index, candles, flow_changes, history, indicators, quotes, save, score
 from steam_mcp import TOOLS, MCPError, call, redact
@@ -258,8 +261,11 @@ def show_scan(scan, fee, key):
         if discarded:
             st.caption(f'已跳过 {discarded} 条无效或重复的 K 线记录。')
         chart_candles(frame, 'item_candles')
-    if not detail.get('weekly_blocked'):
-        show_weekly(key, name, platform)
+    weekly = show_weekly(key, name, platform) if not detail.get('weekly_blocked') else None
+    observed = time.time()
+    technical = {p: trend(series, p, observed) for p, series in (('day', frame), ('week', weekly))
+                 if series is not None and not series.empty}
+    show_volume(name, 'single', technical)
     if frame is not None and not frame.empty:
         for fields in (['MACD', 'DEA', 'HIST'], ['RSI'], ['K', 'D', 'J']):
             if frame[fields].notna().any().any():
@@ -298,6 +304,7 @@ def show_weekly(key, name, platform):
         st.info('暂无可用周线。')
     else:
         chart_candles(frame, 'item_weekly')
+        return frame
 
 
 st.set_page_config(page_title='CS2 短线雷达', page_icon=str(Path(__file__).with_name('radar.ico')), layout='wide')

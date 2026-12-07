@@ -8,6 +8,7 @@ import streamlit as st
 from inventory import held_quantity, holdings, record_exit, record_purchase
 from market_scan import inspect_item, latest_result, population_info, position_results, save_position_review
 from market_signals import ACTION_QUOTE_AGE, SIGNALS
+from market_volume_view import show_volume
 from names_zh import is_stattrak, zh
 from public_inventory import InventoryError
 from steam_mcp import MCPError
@@ -66,6 +67,7 @@ def _position_quote(key, item, platform, position, namespace='inventory'):
         st.info('当前有效卖出参照不足，点击上方获取新的报价。')
         return
     observed = datetime.fromtimestamp(quote_at, tz=ZoneInfo('Asia/Shanghai')).strftime('%m-%d %H:%M')
+    result = dict(result, volume_check=show_volume(item, namespace, result.get('technical')))
     st.write(f'**{SIGNALS[result["signal"]]}** · {result["reason"]}')
     show_trade_plan(result, position, f'{namespace}_plan_{platform}_{item}')
     net = result['metrics'].get('net_bid')
