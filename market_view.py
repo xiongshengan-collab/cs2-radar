@@ -29,6 +29,7 @@ TREND_LABELS = {'buy': '偏强', 'sell': '偏弱', 'neutral': '方向未确认',
 BEHAVIOR_EVIDENCE = {
     'shape': '影线或价格形态', 'confirmed': '有下一根收盘验证',
     'book': '有 24 小时盘口变化', 'short_book': '有短时盘口变化',
+    'formation': '三根已收盘成形',
 }
 
 
@@ -43,12 +44,12 @@ def _technical_charts(technical, item, rules, patterns):
     by_period = {rule['name']: rule for rule in rules}
     for period, (label, _) in TIMEFRAMES.items():
         data = technical[period]
+        rule = by_period.get(label, {})
         st.markdown(f'**{label}** · {data["evidence"]}')
         if data.get('structure'):
             st.caption(data['structure'])
-        grade = data.get('grade')
+        grade = rule.get('adjusted_grade') or data.get('grade')
         if grade:
-            rule = by_period.get(label, {})
             if data['side'] == 'neutral' and rule.get('side') == 'buy':
                 st.caption(f'企稳 {rule["points"]:.1f}/12 分 · {rule["evidence"]}')
             elif data['side'] in ('buy', 'sell'):
@@ -93,7 +94,7 @@ def _technical_charts(technical, item, rules, patterns):
         for pattern in patterns:
             if pattern.get('period') != period or not pattern.get('at') or not pattern.get('price'):
                 continue
-            upper = pattern['kind'] in ('bull_trap', 'upper_rejection')
+            upper = pattern['kind'] in ('bull_trap', 'upper_rejection', 'evening_star')
             marked = pd.Timestamp(pattern['at'], unit='s', tz='UTC').tz_convert('Asia/Shanghai').tz_localize(None)
             chart.add_scatter(x=[marked], y=[pattern['price']], mode='markers', name=pattern['label'],
                               marker={'size': 11, 'symbol': 'triangle-down' if upper else 'triangle-up'},
@@ -205,6 +206,7 @@ def _behavior_board(run_id, detail_key):
         '全部迹象': (), '低位承接': ('accumulation', 'accumulation_watch'),
         '诱多与冲高回落': ('bull_trap', 'failed_breakout', 'distribution'),
         '诱空与下探收回': ('bear_trap', 'shakeout'), '影线试探': ('upper_rejection', 'lower_rejection'),
+        '启明星与黄昏星': ('morning_star', 'evening_star'),
     }
     selection = st.selectbox('看哪类盘面', list(choices), key='market_behavior_kind')
     kinds = choices[selection]

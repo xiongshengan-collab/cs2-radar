@@ -24,7 +24,7 @@ BUY_STRONG = 75
 EARLY_BUY_MIN = 42
 EARLY_BUY_MAX = 59.9
 EARLY_WEEK_MAX = 12
-BEHAVIOR_VERSION = 1
+BEHAVIOR_VERSION = 2
 BUY_MAX_ADJUSTMENT = 6
 ACTION_SCORE_MIN = 50
 ACTION_COVERAGE_MIN = 70
@@ -543,11 +543,72 @@ def _wick_behavior(technical, period):
     return previous_event
 
 
+def _star_at(chart, end, period):
+    first, middle, third = chart[end - 2:end + 1]
+    context = chart[end - 7:end - 2]
+    first_move, last_move = first['c'] - first['o'], third['c'] - third['o']
+    first_body = abs(first_move)
+    if first_body < .01 * first['o'] or first_move * last_move >= 0 or abs(last_move) < .6 * first_body:
+        return None
+    first_wicks, middle_wicks, last_wicks = (candle_wicks(c) for c in (first, middle, third))
+    if (not first_wicks or not middle_wicks or not last_wicks or first_wicks['body'] < .5 or last_wicks['body'] < .5
+            or abs(middle['c'] - middle['o']) > .4 * first_body):
+        return None
+    morning = first_move < 0
+    sign = 1 if morning else -1
+    midpoint = (first['c'] + first['o']) / 2
+    if ((context[-1]['c'] - context[0]['c']) * sign > 0 or (first['c'] - context[-1]['c']) * sign > 0
+            or (third['c'] - midpoint) * sign <= 0):
+        return None
+    middle_edge = max(middle['o'], middle['c']) if morning else min(middle['o'], middle['c'])
+    if (middle_edge - first['c']) * sign > .25 * first_body:
+        return None
+    if morning:
+        level = min(bar['l'] for bar in context)
+        near_level = min(first['l'], middle['l']) <= level * 1.02
+    else:
+        level = max(bar['h'] for bar in context)
+        near_level = max(first['h'], middle['h']) >= level * .98
+    if not near_level:
+        return None
+    following = chart[end + 1] if end + 1 < len(chart) else None
+    confirmed = following is not None and (following['c'] - third['c']) * sign > 0
+    if following and not confirmed:
+        return None
+    label = '启明星' if morning else '黄昏星'
+    if middle_wicks['body'] <= .10:
+        label = '十字' + label
+    evidence = (f'{TIMEFRAMES[period][0]}在{"下跌后靠近支撑" if morning else "上涨后靠近压力"} {level:,.2f}。'
+                f'第一根收 {first["c"]:,.2f}，第二根实体为第一根的 '
+                f'{abs(middle["c"] - middle["o"]) / first_body:.0%}，第三根收 {third["c"]:,.2f}，'
+                f'{"站上" if morning else "跌破"}第一根实体中点 {midpoint:,.2f}。')
+    if confirmed:
+        evidence += f'下一根继续{"上行" if morning else "下行"}至 {following["c"]:,.2f}。'
+    return {
+        'kind': 'morning_star' if morning else 'evening_star', 'label': label, 'evidence': evidence,
+        'period': period, 'at': third.get('t'), 'price': third['l'] if morning else third['h'],
+        'confidence': 'confirmed' if confirmed else 'formation',
+    }
+
+
+def _star_behavior(technical, period):
+    data = technical.get(period, {})
+    chart = data.get('chart', [])
+    if data.get('side') in (None, 'missing'):
+        return None
+    for end in range(max(7, len(chart) - 2), len(chart)):
+        if pattern := _star_at(chart, end, period):
+            return pattern
+    return None
+
+
 def market_patterns(result, technical):
     long = technical.get('week', {}).get('long')
     daily = technical.get('day', {})
     chart = daily.get('chart', [])
     patterns = []
+    candle_patterns = [pattern for period in TIMEFRAMES for identify in (_wick_behavior, _star_behavior)
+                       if (pattern := identify(technical, period))]
     flow = result.get('flow', {}) if result.get('signal') not in ('risk', 'unpriced') else {}
 
     def report(kind, label, explanation, **details):
@@ -563,8 +624,7 @@ def market_patterns(result, technical):
             break
 
     if long is None or daily.get('side') == 'missing' or len(chart) < 11:
-        patterns.extend(pattern for period in TIMEFRAMES if (pattern := _wick_behavior(technical, period)))
-        return long, patterns
+        return long, patterns + candle_patterns
 
     prior = chart[-11:-1]
     last = chart[-1]
@@ -611,8 +671,7 @@ def market_patterns(result, technical):
                    f'价格位于 26 周区间的 {position:.0f}% 位置。日内高点 {last["h"]:,.2f} '
                    f'越过此前压力 {resistance:,.2f}，收盘回到 {last["c"]:,.2f}。',
                    period='day', confidence='shape')
-    patterns.extend(pattern for period in TIMEFRAMES if (pattern := _wick_behavior(technical, period)))
-    return long, patterns
+    return long, patterns + candle_patterns
 
 
 def early_week_evidence(technical, long):
@@ -643,9 +702,19 @@ def early_entry_limit(technical, metric):
 
 def _opposing_behavior(patterns, side):
     kinds = ('distribution', 'failed_breakout') if side == 'buy' else ('accumulation', 'shakeout')
-    trap = 'bull_trap' if side == 'buy' else 'bear_trap'
+    confirmed_kinds = ('bull_trap', 'evening_star') if side == 'buy' else ('bear_trap', 'morning_star')
     return next((p for p in patterns if p['kind'] in kinds
-                 or (p['kind'] == trap and p.get('confidence') == 'confirmed')), None)
+                 or (p['kind'] in confirmed_kinds and p.get('confidence') == 'confirmed')), None)
+
+
+def _star_grade(grade, pattern, side):
+    favorable = pattern['kind'] == ('morning_star' if side == 'buy' else 'evening_star')
+    score = max(0, min(3, grade['swing'] + (1 if favorable else -1)))
+    brake = max(0, grade['momentum'] + score - 3) if grade['risk'] else 0
+    change = score - grade['swing']
+    note = f'{pattern["label"]}调整形态分 {change:+d}'
+    return dict(grade, swing=score, brake=brake, points=grade['trend'] + grade['momentum'] + score - brake,
+                swing_notes=grade['swing_notes'] + [note])
 
 
 def _combined_buy_score(result, base, now, *, early=False):
@@ -665,6 +734,8 @@ def with_volume_score(row, check, now):
 
 
 def confirm(result, technical, *, now=None):
+    long, patterns = market_patterns(result, technical)
+    stars = {p['period']: p for p in patterns if p['kind'] in ('morning_star', 'evening_star')}
     for period, (name, _) in TIMEFRAMES.items():
         rule = next(rule for rule in result['rules'] if rule['name'] == name)
         observed = technical[period]
@@ -672,19 +743,30 @@ def confirm(result, technical, *, now=None):
         points = _points(rule['weight'], observed.get('strength', 0), 0, 12, .65) if side in ('buy', 'sell') else 0.
         evidence = observed['evidence']
         grade = observed.get('grade')
+        rule.pop('adjusted_grade', None)
         if grade and side in ('buy', 'sell'):
+            if period in stars:
+                grade = _star_grade(grade, stars[period], side)
+                rule['adjusted_grade'] = grade
             points = grade['points']
             evidence += (f'趋势结构 {grade["trend"]} 分，动能 {grade["momentum"]} 分，'
                          f'支撑压力 {grade["swing"]} 分。')
             if grade['brake']:
                 evidence += f'短期拉伸扣回 {grade["brake"]} 分。'
+            if period in stars:
+                evidence += f'{grade["swing_notes"][-1]}。'
         rule.update(side=side, evidence=evidence, points=points)
-    long, patterns = market_patterns(result, technical)
     candidate = result['candidate']
     early = early_week_evidence(technical, long) if candidate == 'buy' and result.get('buy_setup') else None
     if early:
         week_rule = next(rule for rule in result['rules'] if rule['name'] == '周线')
-        week_rule.update(side='buy', points=early[0], evidence=early[1])
+        points, evidence = early
+        star = stars.get('week')
+        if star:
+            revised = min(EARLY_WEEK_MAX, points + 1) if star['kind'] == 'morning_star' else max(0, points - 1)
+            evidence += f'{star["label"]}调整企稳分 {revised - points:+.1f}。'
+            points = revised
+        week_rule.update(side='buy', points=points, evidence=evidence)
     coverage, buy, sell = _totals(result['rules'])
     result.update(coverage=coverage, buy=buy, buy_raw=buy, sell=sell, technical=technical, long=long,
                   patterns=patterns, behavior_version=BEHAVIOR_VERSION, buy_stage=None,

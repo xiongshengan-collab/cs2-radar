@@ -312,6 +312,37 @@ class MarketSignalTests(unittest.TestCase):
         tiny_wick = {'o': 5.95, 'l': 5.95, 'h': 5.96, 'c': 5.95}
         self.assertEqual(market_patterns({}, {'day': {'side': 'neutral', 'chart': small_range + [tiny_wick]}})[1], [])
 
+    def test_star_requires_support_context_and_third_closed_candle(self):
+        decline = [{'o': p + .5, 'c': p, 'h': p + 1, 'l': p - 1} for p in (115, 113, 111, 109, 107)]
+        first = {'o': 107, 'c': 97, 'h': 108, 'l': 95}
+        pause = {'o': 97, 'c': 97.2, 'h': 100, 'l': 94}
+        third = {'o': 97.2, 'c': 104, 'h': 105, 'l': 96}
+        shape = decline + [first, pause, third]
+        mirror = [{'o': 220 - x['o'], 'c': 220 - x['c'], 'l': 220 - x['h'], 'h': 220 - x['l']}
+                  for x in shape]
+        technical = {'day': {'side': 'neutral', 'chart': shape},
+                     'week': {'side': 'neutral', 'chart': mirror}}
+        stars = [p for p in market_patterns({}, technical)[1] if p['kind'].endswith('_star')]
+        self.assertEqual([(p['kind'], p['label'], p['confidence']) for p in stars], [
+            ('morning_star', '十字启明星', 'formation'), ('evening_star', '十字黄昏星', 'formation'),
+        ])
+        shape.append({'o': 104, 'c': 106, 'h': 107, 'l': 103})
+        stars = [p for p in market_patterns({}, technical)[1] if p['kind'] == 'morning_star']
+        self.assertEqual(stars[0]['confidence'], 'confirmed')
+        self.assertIn('下一根', stars[0]['evidence'])
+        assessed = assess(quotes(book(ask=90, demand=26, bid=89), now=NOW), 'YOUPIN', pd.DataFrame(), .025)
+        technical['day'].update(side='buy', evidence='日线确认', grade={
+            'trend': 14, 'momentum': 2, 'swing': 1, 'brake': 0, 'points': 17, 'risk': [], 'swing_notes': [],
+        })
+        technical['week']['evidence'] = '周线震荡'
+        confirm(assessed, technical)
+        day_rule = next(rule for rule in assessed['rules'] if rule['name'] == '日线')
+        self.assertEqual(day_rule['points'], 18)
+        confirm(assessed, technical)
+        self.assertEqual(day_rule['points'], 18)
+        technical['day']['chart'] = shape[:7]
+        self.assertFalse(any(p['kind'] == 'morning_star' for p in market_patterns({}, technical)[1]))
+
     def test_liquidity_and_reference_noise_do_not_become_anomalies(self):
         illiquid = assess(quotes(book(ask=100, demand=2, bid=80), now=NOW), 'YOUPIN', pd.DataFrame(), .025)
         self.assertEqual(illiquid['signal'], 'liquidity')
