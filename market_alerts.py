@@ -1,3 +1,4 @@
+import logging
 import os
 import re
 import sqlite3
@@ -14,11 +15,15 @@ from market_population import POPULATION_MAX, POPULATION_MIN, POPULATION_TTL
 from market_signals import ACTION_QUOTE_AGE
 from names_zh import is_stattrak, non_stattrak_sql
 from radar_core import db
+from steam_watch import monitored_positions
 from trade_plan import BUY_STRONG, trade_plan
 
 COOLDOWN = 12 * 3600
 PUSH_DAILY_LIMIT = 5
 RECHECK_INTERVAL = 120
+
+# The push provider places its credential in the request path.
+logging.getLogger('httpx').setLevel(logging.WARNING)
 
 # An alert describes one observed price and score. A newer observation of the
 # same item can have a different entry limit even before the old price expires.
@@ -46,6 +51,13 @@ CREATE TABLE IF NOT EXISTS market_alerts (
     state TEXT NOT NULL, push_attempt_at INTEGER
 );
 CREATE INDEX IF NOT EXISTS market_alert_items ON market_alerts(platform,item,created_at);
+CREATE TABLE IF NOT EXISTS market_exit_alerts (
+    id INTEGER PRIMARY KEY, platform TEXT NOT NULL, item TEXT NOT NULL, label TEXT NOT NULL,
+    score REAL NOT NULL, quantity INTEGER NOT NULL, quote_at INTEGER NOT NULL,
+    created_at INTEGER NOT NULL, price TEXT NOT NULL, net TEXT NOT NULL, reason TEXT NOT NULL,
+    state TEXT NOT NULL, push_attempt_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS market_exit_items ON market_exit_alerts(platform,item,created_at);
 """
 
 
@@ -102,8 +114,94 @@ def latest_alerts():
         )]
 
 
-def _claim(now):
+def latest_exit_alerts():
+    with closing(_db()) as connection:
+        return [dict(row) for row in connection.execute(
+            'SELECT * FROM market_exit_alerts ORDER BY id DESC LIMIT 30',
+        )]
+
+
+def _attempts_today(connection, now):
     today = datetime.fromtimestamp(now, ZoneInfo('Asia/Shanghai')).replace(hour=0, minute=0, second=0, microsecond=0)
+    after = today.timestamp()
+    buy = connection.execute(
+        """SELECT COUNT(*) FROM market_alerts WHERE push_attempt_at>=?
+           AND state IN ('sent','sending','failed','uncertain')""", (after,),
+    ).fetchone()[0]
+    sell = connection.execute(
+        'SELECT COUNT(*) FROM market_exit_alerts WHERE push_attempt_at>=?', (after,),
+    ).fetchone()[0]
+    return buy + sell
+
+
+def send_wechat(title, message, *, key=None, api=None):
+    key = key or push_key()
+    if not key:
+        return 'unconfigured'
+    try:
+        post = api.post if api else httpx.post
+        response = post(
+            f'https://sctapi.ftqq.com/{key}.send', data={'title': title, 'desp': message},
+            timeout=7, follow_redirects=False,
+        )
+        if response.status_code == 200:
+            body = response.json()
+            if isinstance(body, dict) and body.get('code') == 0:
+                return 'sent'
+    except httpx.RequestError:
+        return 'uncertain'
+    except ValueError:
+        pass
+    return 'failed'
+
+
+def notify_exit(row, now, *, api=None):
+    if row['signal'] != 'sell' or is_stattrak(row['item']):
+        return False
+    position = monitored_positions(now).get(row['item'])
+    if position is None:
+        return False
+    label, quantity = position
+    plan = trade_plan(row, now, holding=quantity)
+    if not plan['steps']:
+        return False
+    metric = row['metrics']
+    key = push_key()
+    with closing(_db()) as connection, connection:
+        connection.execute('BEGIN IMMEDIATE')
+        recent = connection.execute(
+            '''SELECT id,state FROM market_exit_alerts WHERE platform=? AND item=? AND created_at>=?
+               ORDER BY id DESC LIMIT 1''',
+            (row['platform'], row['item'], now - COOLDOWN),
+        ).fetchone()
+        send = bool(key) and _attempts_today(connection, now) < PUSH_DAILY_LIMIT
+        if recent is not None and (recent['state'] != 'app' or not send):
+            return False
+        fields = (row['sell'], quantity, row['quote_at'], int(now), str(plan['price']),
+                  f'{metric["net_bid"]:.2f}', row['reason'], 'sending' if send else 'app', int(now) if send else None)
+        if recent is None:
+            alert_id = connection.execute(
+                '''INSERT INTO market_exit_alerts(platform,item,label,score,quantity,quote_at,created_at,price,net,reason,state,push_attempt_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?)''', (row['platform'], row['item'], label, *fields),
+            ).lastrowid
+        else:
+            alert_id = recent['id']
+            connection.execute(
+                '''UPDATE market_exit_alerts SET score=?,quantity=?,quote_at=?,created_at=?,price=?,net=?,reason=?,state=?,push_attempt_at=?
+                   WHERE id=?''', (*fields, alert_id),
+            )
+    if send:
+        title = f'CS2 持仓出手提醒 {row["sell"]:.1f} 分'
+        message = (f'{label} · {row["item"]}\n\n平台 {row["platform"]}，核对持有 {quantity} 件。'
+                   f'参考求购 ¥{plan["price"]}，扣费后约 ¥{metric["net_bid"]:.2f} / 件。'
+                   f'请先核对 Steam 可交易件数，再在「我的库存」查看分批计划。\n\n{row["reason"]}')
+        state = send_wechat(title, message, key=key, api=api)
+        with closing(_db()) as connection, connection:
+            connection.execute('UPDATE market_exit_alerts SET state=? WHERE id=?', (state, alert_id))
+    return True
+
+
+def _claim(now):
     with closing(_db()) as connection, connection:
         connection.execute('BEGIN IMMEDIATE')
         connection.execute(
@@ -114,11 +212,7 @@ def _claim(now):
             "UPDATE market_alerts SET state='expired' WHERE state='pending' AND quote_at<?",
             (now - ACTION_QUOTE_AGE,),
         )
-        attempts = connection.execute(
-            "SELECT COUNT(*) FROM market_alerts WHERE push_attempt_at>=? AND state IN ('sent','sending','failed','uncertain')",
-            (today.timestamp(),),
-        ).fetchone()[0]
-        if attempts >= PUSH_DAILY_LIMIT:
+        if _attempts_today(connection, now) >= PUSH_DAILY_LIMIT:
             return None
         alert = connection.execute(
             f"""SELECT a.*,r.id AS run_id,r.fee,p.copies AS population,p.fetched_at AS population_at
@@ -169,20 +263,6 @@ def deliver_next(now=None, *, api=None, recheck):
     message = (f'{alert["label"]}\n\n{alert["item"]}\n\n'
                f'复核后的每件限价 ¥{details["max_price"]}，扣费目标挂牌 ¥{details["target"]}。'
                f'先看雷达里的最新盘口与预算，首笔以 1 件试单做复核。\n\n{details["reason"]}')
-    state = 'failed'
-    try:
-        post = api.post if api else httpx.post
-        response = post(
-            f'https://sctapi.ftqq.com/{key}.send', data={'title': title, 'desp': message},
-            timeout=7, follow_redirects=False,
-        )
-        if response.status_code == 200:
-            body = response.json()
-            if isinstance(body, dict) and body.get('code') == 0:
-                state = 'sent'
-    except httpx.RequestError:
-        state = 'uncertain'
-    except ValueError:
-        pass
+    state = send_wechat(title, message, key=key, api=api)
     with closing(_db()) as connection, connection:
         connection.execute('UPDATE market_alerts SET state=? WHERE id=?', (state, alert['id']))

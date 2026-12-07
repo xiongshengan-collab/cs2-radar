@@ -1,11 +1,13 @@
+import argparse
 import logging
+import os
 import sqlite3
 import time
 import tomllib
 from contextlib import closing
 from pathlib import Path
 
-from market_scan import _claim_run, _connect, _watch
+from market_scan import _claim_run, _connect, _run, _watch
 
 def initialize():
     with closing(_connect()) as connection, connection:
@@ -29,7 +31,10 @@ def next_run():
     return _claim_run(watch['platform'], .025, background=True)
 
 
-def main():
+def _key():
+    value = os.getenv('STEAMDT_API_KEY', '').strip()
+    if value:
+        return value
     try:
         with Path('.streamlit/secrets.toml').open('rb') as config:
             key = tomllib.load(config).get('STEAMDT_API_KEY')
@@ -37,7 +42,36 @@ def main():
         raise SystemExit('扫描后台无法读取挂载的 Secrets，请检查路径、权限和 TOML 格式。') from None
     if not isinstance(key, str) or not key.strip():
         raise SystemExit('扫描后台需要在挂载的 Secrets 中配置 STEAMDT_API_KEY。')
+    return key.strip()
+
+
+def run_window(key, seconds):
+    initialize()
+    job = next_run()
+    if job is None:
+        return
+    run_id, owner = job
+    try:
+        _run(key, run_id, owner, until=time.monotonic() + seconds)
+    finally:
+        with closing(_connect()) as connection, connection:
+            connection.execute(
+                '''UPDATE market_runs SET state='paused',lease_until=0,note='本次分批已保存，等待下一次计划运行。'
+                   WHERE id=? AND owner=? AND state IN ('running','pausing')''', (run_id, owner),
+            )
+
+
+def main():
+    parser = argparse.ArgumentParser(description='运行独立的雷达后台扫描器')
+    parser.add_argument('--window', type=int, help='单次分批的运行秒数')
+    args = parser.parse_args()
+    if args.window is not None and not 5 <= args.window <= 3600:
+        parser.error('分批运行时间必须在 5 到 3600 秒之间。')
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(message)s')
+    key = _key()
+    if args.window is not None:
+        run_window(key, args.window)
+        return
     initialized = False
     while True:
         try:
@@ -47,7 +81,7 @@ def main():
             job = next_run()
             if job is not None:
                 logging.info('后台开始处理扫描 %d。', job[0])
-                _watch(key.strip(), *job)
+                _watch(key, *job)
         except sqlite3.Error:
             logging.warning('暂时无法访问扫描数据库，将自动重试。')
         time.sleep(3)

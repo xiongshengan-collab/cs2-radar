@@ -9,7 +9,7 @@ from uuid import uuid4
 
 import pandas as pd
 
-from market_alerts import SCHEMA as ALERT_SCHEMA, deliver_next, record_buy_alert
+from market_alerts import SCHEMA as ALERT_SCHEMA, deliver_next, notify_exit, record_buy_alert
 from market_population import (
     PAGE_INTERVAL, POPULATION_MAX, POPULATION_MIN, POPULATION_TTL, USER_AGENT,
     PopulationError, fetch_counts, page_client, read_robots,
@@ -21,6 +21,8 @@ from names_zh import WEARS, is_stattrak, non_stattrak_sql
 from radar_core import QUOTE_MAX_AGE, candles, db, history, quotes, save
 from steam_mcp import MCPError, call, call_klines
 from steam_open import BATCH_INTERVAL, BATCH_SIZE, CATALOG_INTERVAL, SteamOpenError, batch_prices, catalog, client
+from steam_watch import next_position, sync_steam
+from public_inventory import InventoryError
 from trade_plan import BUY_STRONG, trade_plan
 
 LEASE_SECONDS = 180
@@ -732,7 +734,20 @@ def _confirm_notification_quote(key, alert):
     return {'score': current['buy'], 'max_price': plan['price'], 'target': plan['target'], 'reason': current['reason']}
 
 
-def _run(key, run_id, owner):
+def _check_holding(key, platform, fee):
+    try:
+        sync_steam()
+        position = next_position(platform, time.time())
+        if position is None:
+            return
+        item, _, _ = position
+        row = inspect_item(key, item, platform, fee)
+        notify_exit(dict(row, item=item, platform=platform, fee=fee), time.time())
+    except (InventoryError, MCPError, ValueError, sqlite3.Error):
+        logging.getLogger(__name__).warning('本次持仓复核暂不可用，将继续扫描其他饰品。')
+
+
+def _run(key, run_id, owner, *, until=None):
     try:
         with client(key) as api, page_client() as site:
             _queue(api, run_id, owner)
@@ -740,9 +755,10 @@ def _run(key, run_id, owner):
             schemas = None
             review_ready_at = 0
             alert_check_at = 0
+            holding_check_at = 0
             population_ready_at = 0
             robots = None
-            while True:
+            while until is None or time.monotonic() < until:
                 run, names, delay = _reserve_batch(run_id, owner)
                 if run is None:
                     return
@@ -753,6 +769,9 @@ def _run(key, run_id, owner):
                         logging.getLogger(__name__).warning('暂时无法写入推送状态。')
                     alert_check_at = time.time() + 15
                 if not names:
+                    if time.time() >= holding_check_at:
+                        _check_holding(key, run['platform'], run['fee'])
+                        holding_check_at = time.time() + 30
                     if 0 < delay < 5:
                         time.sleep(min(delay, 3))
                         continue

@@ -1,4 +1,5 @@
 import sqlite3
+import time
 from base64 import b64encode
 from datetime import datetime
 from functools import lru_cache
@@ -10,8 +11,9 @@ from zoneinfo import ZoneInfo
 import streamlit as st
 from PIL import Image
 
-from market_alerts import latest_alerts, push_key
+from market_alerts import latest_alerts, latest_exit_alerts, push_key, send_wechat
 from market_scan import population_info
+from market_signals import ACTION_QUOTE_AGE
 from names_zh import zh
 from public_inventory import InventoryError, read_inventory
 from trade_plan import BUY_STRONG
@@ -108,7 +110,7 @@ def show_brand():
     )
 
 
-ROUTES = {'market': '全盘扫描', 'item': '饰品查询', 'alerts': '买入提醒', 'inventory': '我的库存', 'public': '公开库存核对'}
+ROUTES = {'market': '全盘扫描', 'item': '饰品查询', 'alerts': '买卖提醒', 'inventory': '我的库存', 'public': '公开库存核对'}
 
 
 def show_navigation():
@@ -127,7 +129,7 @@ def show_navigation():
         st.query_params.from_dict({'view': target})
         st.session_state.navigation_route = target
 
-    short = {'全盘扫描': '全盘', '饰品查询': '查询', '买入提醒': '提醒', '我的库存': '持仓', '公开库存核对': '查库存'}
+    short = {'全盘扫描': '全盘', '饰品查询': '查询', '买卖提醒': '提醒', '我的库存': '持仓', '公开库存核对': '查库存'}
     with st.container(key='radar_nav'):
         return st.radio('雷达功能', list(ROUTES.values()), format_func=short.get,
                         key='radar_page', on_change=change_page, horizontal=True, label_visibility='collapsed')
@@ -158,12 +160,23 @@ def show_alert_status():
 
 @st.fragment(run_every=12)
 def show_alerts(platforms):
-    st.subheader('买入提醒')
+    st.subheader('买卖提醒')
     configured = bool(push_key())
-    if configured:
-        st.caption(f'微信推送已配置，优先发送 {BUY_STRONG} 分及以上强信号，北京时间每天最多 5 条。')
-    else:
-        st.caption(f'已开启站内提醒。配置 Server酱 Turbo 后，{BUY_STRONG} 分及以上强信号也可推送到微信。')
+    with st.expander('连接微信', expanded=not configured):
+        st.link_button('打开 Server酱 Turbo 获取 SendKey', 'https://sct.ftqq.com/docs/getting-started/sendkey/')
+        st.caption('用微信扫码登录并绑定微信接收通道，再把 SendKey 填进运行雷达的 Secrets。')
+        st.code('SERVERCHAN_SENDKEY = "你的 SendKey"', language='toml')
+        st.caption(f'达标的持仓卖出提醒与 {BUY_STRONG} 分起的强买入提醒共用每天最多 5 次自动推送。')
+        if configured and st.button('发送一条微信测试', key='test_wechat'):
+            state = send_wechat('CS2 雷达连接测试', '雷达已连接微信提醒。')
+            if state == 'sent':
+                st.success('Server酱已接收测试，请查看绑定的微信。')
+            else:
+                st.warning('测试没有收到发送成功回执。请核对微信通道、SendKey 和额度。')
+    direction = st.radio('提醒类型', ('持仓出手', '买入候选'), horizontal=True)
+    if direction == '持仓出手':
+        _show_exit_alerts(platforms)
+        return
     try:
         rows = latest_alerts()
     except sqlite3.Error:
@@ -195,6 +208,28 @@ def show_alerts(platforms):
             else:
                 st.caption('历史信号 · 当时的报价、得分或存世量条件已失效，请重新查询。')
             with st.expander('查看触发依据'):
+                st.write(row['reason'])
+                st.caption(row['item'])
+
+
+def _show_exit_alerts(platforms):
+    try:
+        rows = latest_exit_alerts()
+    except sqlite3.Error:
+        st.error('暂时无法读取持仓出手提醒。')
+        return
+    if not rows:
+        st.info('暂无持仓出手提醒。关联 Steam 库存或登记持仓后，后台会单独复核你持有的外观。')
+        return
+    for row in rows:
+        with st.container(border=True):
+            st.write(f'**{row["label"]} · 出手 {row["score"]:.1f} 分**')
+            st.caption(f'{platforms.get(row["platform"], row["platform"])} · {_time(row["created_at"])} · 当时核实持有 {row["quantity"]} 件')
+            if time.time() - row['quote_at'] <= ACTION_QUOTE_AGE:
+                st.write(f'触发时参考求购 ¥{row["price"]}，扣费后约 ¥{row["net"]} / 件。')
+            if row['state'] == 'sent':
+                st.caption('Server酱已接收推送')
+            with st.expander('核对触发依据'):
                 st.write(row['reason'])
                 st.caption(row['item'])
 

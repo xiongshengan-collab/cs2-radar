@@ -312,7 +312,7 @@ if not key:
 page = show_navigation()
 view = st.query_params.get('view', 'market')
 scan_platforms = {'YOUPIN': PLATFORMS['YOUPIN'], **{k: v for k, v in PLATFORMS.items() if k != 'ALL'}}
-if page == '买入提醒':
+if page == '买卖提醒':
     show_alerts(scan_platforms)
     st.stop()
 show_alert_status()

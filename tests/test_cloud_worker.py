@@ -45,3 +45,12 @@ class CloudWorkerTests(unittest.TestCase):
             self.assertEqual(cloud_worker.next_run()[0], queued['id'])
             thread.assert_not_called()
         self.assertEqual(progress('BUFF')['fee'], .03)
+
+    def test_timed_run_releases_lease_without_disabling_watch(self):
+        with patch('cloud_worker._run') as scan:
+            cloud_worker.run_window('test-key', 30)
+        scan.assert_called_once()
+        saved = progress('YOUPIN')
+        self.assertEqual(saved['state'], 'paused')
+        self.assertTrue(saved['enabled'])
+        self.assertEqual(cloud_worker.next_run()[0], saved['id'])

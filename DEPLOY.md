@@ -20,3 +20,15 @@ curl --fail http://127.0.0.1:8501/_stcore/health
 ```
 
 扫描服务首次取得有效报价后，登录手机页面并查看最近有效报价时间。完成更新后可以重启网页服务，再确认扫描进度继续增加。服务器重启后，Docker 会按 `unless-stopped` 恢复服务。[Docker 重启策略](https://docs.docker.com/engine/containers/start-containers-automatically/)
+
+## GitHub Actions 分批扫描
+
+没有常在线服务器时，可在私有仓库启用 `.github/workflows/radar-scan.yml`。每小时第 17 分钟排一次，执行时间可能延迟。此模式会从独立的加密进度恢复，也能直接发微信提醒。Streamlit 网页和本机各自使用自己的 SQLite 数据库。[GitHub 定时规则](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule)
+
+1. 在仓库 Settings → Secrets and variables → Actions 添加 `STEAMDT_API_KEY`。需发微信时添加 `SERVERCHAN_SENDKEY`，需按个人持仓复核时添加 `RADAR_STEAM_PROFILE`。
+2. 生成 Fernet 密钥并存为 `RADAR_CHECKPOINT_KEY`。可使用安装有 `cryptography` 的 Python 执行下面的命令。加密密钥应留在 Secrets。
+3. 设置 Actions 套餐预算后，加仓库变量 `CS2_RADAR_ENABLED`，值为 `1`。在 Actions 手动运行一次，检查三个步骤都完成，再将后续批次交给定时触发。
+
+```sh
+python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())'
+```
