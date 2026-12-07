@@ -391,7 +391,7 @@ def _candidate_cards(rows, now, view_key, positions):
                 if held:
                     st.caption(f'已登记持仓 {held:,} 件')
                 st.button(
-                    '查看操作计划' if plan and plan['steps'] else '查看判断依据',
+                    '查看综合判断',
                     key=f'{view_key}_open_{row["item"]}', on_click=_set_detail, args=(view_key, row['item']),
                 )
 
@@ -436,7 +436,7 @@ def _comparison_table(rows, now, view_key):
     choices = {row['item']: row for row in rows}
     widget_key = f'{view_key}_select'
     st.selectbox(
-        '查看分步操作与日周线', list(choices), index=None, placeholder='选择一件饰品',
+        '查看单件综合判断', list(choices), index=None, placeholder='选择一件饰品',
         format_func=lambda value: f'{choices[value]["label"]} · {value}',
         key=widget_key, on_change=_open_table_item, args=(view_key, widget_key),
     )
@@ -534,6 +534,7 @@ def _market_board(key, platforms, mobile):
     if board == 'supply':
         _activity_board(run, platform, now, detail_key)
         return
+    st.subheader('综合判断')
     if board == 'watch':
         st.caption('低于参考限价且退出差额达标。日线走强后，周线企稳或同步转强可进入买入候选。')
     with st.expander('筛选与显示'):
@@ -584,6 +585,15 @@ def _market_board(key, platforms, mobile):
             st.info(f'当前没有通过{view[:2]}条件的饰品。')
             if run['reviews']:
                 st.caption(f'有 {run["reviews"]:,} 款仍在等待日线和周线复核。')
+            if board == 'buy':
+                previews = candidates['sell'][:1] + candidates['watch'][:1]
+                if previews:
+                    st.caption('本轮其他结果')
+                    positions = {p['item']: p for p in holdings()}
+                    _candidate_cards(previews, now, detail_key, positions)
+                else:
+                    st.button('查看全部结果', key=f'{detail_key}_all',
+                              on_click=_open_all_results, args=(platform,))
         else:
             st.info('当前榜单暂无可展示的结果。')
         return
@@ -595,6 +605,11 @@ def _market_board(key, platforms, mobile):
         _candidate_cards(rows[(page - 1) * page_size:page * page_size], now, detail_key, positions)
     else:
         _comparison_table(rows, now, detail_key)
+
+
+def _open_all_results(platform):
+    st.session_state.pop(f'market_detail_{platform}_all', None)
+    st.session_state.market_board = '全部结果'
 
 
 @st.fragment(run_every=12)

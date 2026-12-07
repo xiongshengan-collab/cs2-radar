@@ -1,3 +1,4 @@
+import time
 import unittest
 from copy import deepcopy
 from unittest.mock import patch
@@ -39,3 +40,30 @@ class MarketViewTests(unittest.TestCase):
         self.assertFalse(app.radio)
         self.assertTrue(any(button.label == '开始持续扫描' for button in app.button))
         start.assert_not_called()
+
+    def test_empty_buy_home_still_opens_a_current_decision(self):
+        now = int(time.time())
+        run = {'id': 1, 'platform': 'YOUPIN', 'state': 'running', 'fee': .025,
+               'note': '', 'last_quote': now, 'fresh': 1, 'reviews': 0}
+        row = {
+            'item': 'Example (Factory New)', 'label': '测试饰品（崭新出厂）', 'signal': 'wait',
+            'quote_at': now, 'round_id': 1, 'fee': .025, 'buy_setup': True,
+            'buy': 36, 'sell': 3, 'coverage': 70, 'population': 20000, 'population_at': now,
+            'wear_attempts': 1, 'rules': [], 'reason': '等待周线确认。', 'metrics': {'ask': 8, 'buy_ceiling': 8.5},
+        }
+        app = AppTest.from_string(
+            "from market_view import show_market_scan\n"
+            "show_market_scan('test', {'YOUPIN': '悠悠有品'})"
+        )
+        rows = {'buy': [], 'sell': [], 'watch': [row], 'all': [row]}
+        with (patch('market_view.progress', return_value=run),
+              patch('market_view.standings', side_effect=lambda run_id, signal, **kwargs: rows[signal]),
+              patch('market_view._collect_details'), patch('market_view.holdings', return_value=[]),
+              patch('market_view.show_volume', return_value=None), patch('market_view.purchase_form')):
+            app.run()
+            self.assertFalse(app.exception)
+            self.assertIn('综合判断', [heading.value for heading in app.subheader])
+            self.assertTrue(any('没有通过买入条件' in message.value for message in app.info))
+            next(button for button in app.button if button.label == '查看综合判断').click().run()
+            self.assertFalse(app.exception)
+            self.assertTrue(any('综合判断 · 折价观察' in block.value for block in app.markdown))
