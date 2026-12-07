@@ -17,7 +17,7 @@ from market_population import (
     PopulationError, fetch_counts, page_client, read_robots,
 )
 from market_signals import (
-    ACTION_QUOTE_AGE, BUY_SCORE_MIN, TIMEFRAMES, assess, confirm, market_patterns, reclassify_risk, trend,
+    ACTION_QUOTE_AGE, EARLY_BUY_MIN, TIMEFRAMES, assess, confirm, market_patterns, reclassify_risk, trend,
 )
 from market_volume import SALES_BATCH, SALES_SCHEMA, SALES_TTL, read_sales, refresh_sales, volume_check
 from names_zh import WEARS, is_stattrak, non_stattrak_sql
@@ -157,7 +157,7 @@ def progress(platform):
         return status
 
 
-def standings(run_id, signal, include_old=False, term='', min_buy=BUY_SCORE_MIN):
+def standings(run_id, signal, include_old=False, term='', min_buy=EARLY_BUY_MIN):
     now = time.time()
     filters = [
         'l.platform=(SELECT platform FROM market_runs WHERE id=?)',
@@ -173,7 +173,7 @@ def standings(run_id, signal, include_old=False, term='', min_buy=BUY_SCORE_MIN)
         params.append(signal)
     if signal == 'buy':
         filters.append('m.buy>=?')
-        params.append(max(min_buy, BUY_SCORE_MIN))
+        params.append(max(min_buy, EARLY_BUY_MIN))
     if not include_old and signal != 'unpriced':
         filters.append('m.quote_at>=?')
         max_age = ACTION_QUOTE_AGE if signal in ('buy', 'sell', 'watch') else QUOTE_MAX_AGE
@@ -884,6 +884,31 @@ def update_risk_labels():
     return before, after
 
 
+def review_saved_early_buys(run_id):
+    """Apply the early-entry rule to fresh quotes already reviewed before an upgrade."""
+    with closing(_connect()) as connection, connection:
+        rows = connection.execute(
+            f"""SELECT m.run_id,m.item,m.detail FROM market_latest l
+               JOIN market_items m ON m.run_id=l.run_id AND m.item=l.item
+               WHERE l.platform=(SELECT platform FROM market_runs WHERE id=?)
+               AND m.signal='wait' AND m.quote_at>=? AND {non_stattrak_sql('m.item')}
+               AND json_extract(m.detail,'$.buy_setup')=1
+               AND json_extract(m.detail,'$.candidate')='buy'
+               AND json_extract(m.detail,'$.technical.day.side')='buy'
+               AND json_extract(m.detail,'$.technical.week.side')='neutral'
+               AND json_type(m.detail,'$.buy_stage') IS NULL""",
+            (run_id, time.time() - ACTION_QUOTE_AGE),
+        ).fetchall()
+        for row in rows:
+            result = json.loads(row['detail'])
+            confirm(result, result['technical'])
+            connection.execute(
+                """UPDATE market_items SET signal=?, quote_at=?, buy=?, sell=?, coverage=?, risks=?, detail=?
+                   WHERE run_id=? AND item=? AND detail=?""",
+                _result_fields(result) + (row['run_id'], row['item'], row['detail']),
+            )
+
+
 def _update_checked_signal(alert, current):
     with closing(_connect()) as connection, connection:
         connection.execute('BEGIN IMMEDIATE')
@@ -944,6 +969,7 @@ def _check_holding(key, platform, fee):
 
 def _run(key, run_id, owner, *, until=None):
     try:
+        review_saved_early_buys(run_id)
         with client(key) as api, page_client() as site:
             _queue(api, run_id, owner)
             failures = 0

@@ -11,9 +11,10 @@ import httpx
 import pandas as pd
 
 import market_scan as scan
-from market_signals import BUY_SCORE_MIN, WEIGHTS, assess, confirm, market_patterns, reclassify_risk, trend
+from market_signals import BUY_SCORE_MIN, EARLY_BUY_MIN, WEIGHTS, assess, confirm, market_patterns, reclassify_risk, trend
 from radar_core import candles, quotes, save
 from steam_mcp import MCPError
+from trade_plan import trade_plan
 
 NOW = pd.Timestamp('2026-12-07 16:00:00', tz='Asia/Shanghai').timestamp()
 
@@ -132,6 +133,27 @@ class MarketSignalTests(unittest.TestCase):
         near = quotes([quote('YOUPIN', 100, 30, 6, 95)], now=NOW).iloc[0]
         self.assertEqual(near.effective_demand, 6)
         self.assertEqual(near.demand_ratio, .2)
+
+    def test_early_trial_accepts_weekly_stabilization_and_limits_exposure(self):
+        result = assess(quotes(book(ask=94, demand=26, bid=92), now=NOW), 'YOUPIN', pd.DataFrame(), .025)
+        end = pd.Timestamp('2026-12-06', tz='Asia/Shanghai')
+        day = trend(technical_points(1, True, end), 'day', NOW) | {'strength': 12}
+        week = trend(technical_points(7, True, end), 'week', NOW)
+        week.update(side='neutral', long=week['long'] | {'position': 25, 'score': 15})
+        confirm(result, {'day': day, 'week': week})
+        self.assertEqual((result['signal'], result['buy_stage']), ('buy', 'early'))
+        self.assertGreaterEqual(result['buy'], EARLY_BUY_MIN)
+        self.assertLess(result['buy'], BUY_SCORE_MIN)
+        row = result | {'fee': .025, 'population': 25_000, 'population_at': NOW}
+        self.assertEqual(trade_plan(row, NOW, budget=500)['quantity'], 0)
+        self.assertEqual(trade_plan(row, NOW, budget=5000)['quantity'], 1)
+        self.assertIn('企稳试单', trade_plan(row, NOW)['title'])
+        opposing = {'fetched_at': NOW, 'blocked_side': None,
+                    'periods': {'day': {'sales': {'direction': 'sell'}}}}
+        self.assertFalse(trade_plan(row | {'volume_check': opposing}, NOW)['ready'])
+        self.assertTrue(trade_plan(row | {'volume_check': opposing | {'fetched_at': NOW - 7201}}, NOW)['ready'])
+        failed = week | {'chart': [*week['chart'][:-1], week['chart'][-1] | {'l': 1}]}
+        self.assertEqual(confirm(result, {'day': day, 'week': failed})['signal'], 'wait')
 
     def test_sell_still_needs_both_periods_and_insufficient_data_can_block_it(self):
         reviewed = assess(quotes(book(ask=110, demand=5, bid=108), now=NOW), 'YOUPIN', pd.DataFrame(), .025)

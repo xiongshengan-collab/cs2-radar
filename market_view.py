@@ -13,9 +13,9 @@ from market_population import POPULATION_MAX, POPULATION_MIN, item_url
 from market_scan import inspect_item, pause_scan, progress, standings, start_scan, supply_observations
 from market_signals import (
     ACTION_COVERAGE_MIN, ACTION_MARGIN_MIN, ACTION_QUOTE_AGE, ACTION_SCORE_MIN,
-    BUY_SCORE_MIN, SIGNALS, SUPPLY_STATES, SUPPLY_WINDOWS, TIMEFRAMES, meets_action_score,
+    BUY_SCORE_MIN, EARLY_BUY_MIN, SIGNALS, SUPPLY_STATES, SUPPLY_WINDOWS, TIMEFRAMES, meets_action_score,
 )
-from market_volume import volume_blocks
+from market_volume import early_volume_conflict, volume_blocks
 from market_volume_view import show_volume
 from radar_core import QUOTE_MAX_AGE
 from steam_mcp import MCPError
@@ -59,10 +59,13 @@ def _judgment(row, now):
     if row['signal'] in ('buy', 'sell'):
         if row['quote_at'] is None or now - row['quote_at'] > ACTION_QUOTE_AGE:
             return '需复核报价'
-        if not meets_action_score(row['signal'], row['coverage'], row['buy'], row['sell'], row.get('buy_raw')):
+        stage = row.get('buy_stage')
+        if not meets_action_score(row['signal'], row['coverage'], row['buy'], row['sell'], row.get('buy_raw'), stage):
             return SIGNALS['wait']
         if volume_blocks(row.get('volume_check'), row['signal'], now):
             return '量价分歧复核'
+        if row['signal'] == 'buy' and stage == 'early':
+            return '量价分歧复核' if early_volume_conflict(row.get('volume_check'), now) else '企稳试单'
     if (row.get('buy_setup') and row['signal'] in ('wait', 'review') and row['quote_at'] is not None
             and now - row['quote_at'] <= ACTION_QUOTE_AGE):
         return '折价观察'
@@ -167,7 +170,8 @@ def _reason_card(row, current_run, key, position):
     if row['rules']:
         raw = row.get('buy_raw')
         if raw is not None and row['buy'] != raw:
-            st.caption(f'原始买入分 {raw:.1f} · 有效项覆盖 {row["coverage"]}/100 · 缺项校正后 {row["buy"]:.1f} 分。')
+            adjustment = '企稳档封顶' if row.get('buy_stage') == 'early' else '缺项校正'
+            st.caption(f'原始买入分 {raw:.1f} · 有效项覆盖 {row["coverage"]}/100 · {adjustment}后 {row["buy"]:.1f} 分。')
         st.dataframe([{
             '规则': rule['name'], '权重': rule['weight'],
             '买入分': rule['points'] if rule['side'] == 'buy' else 0 if rule['side'] != 'missing' else None,
@@ -391,17 +395,18 @@ def _market_board(key, platforms, mobile):
         _supply_board(platform, now, detail_key)
         return
     if board == 'watch':
-        st.caption('低于参考限价且退出差额达标。等待日线、周线、长线和评分共同确认后，再查看试单计划。')
+        st.caption('低于参考限价且退出差额达标。日线走强后，周线企稳或同步转强可进入买入候选。')
     with st.expander('筛选与显示'):
         term = st.text_input('按中文或 Steam 市场名搜索', key=f'market_search_{platform}_{board}')
         show_cards = st.toggle('卡片视图', value=mobile or board in ('buy', 'sell', 'watch'), key=f'market_cards_{board}')
         selected, include_old = board, False
-        min_buy = BUY_SCORE_MIN
+        min_buy = EARLY_BUY_MIN
         only_held = False
         if board == 'buy':
-            min_buy = st.number_input('买入分门槛', min_value=BUY_SCORE_MIN, max_value=100,
-                                     value=BUY_SCORE_MIN, step=1, key='market_min_buy')
-            st.caption(f'{BUY_SCORE_MIN} 分起试单，{BUY_STRONG} 分起为强信号。日周线同向、盘口和长线条件达标，'
+            min_buy = st.number_input('买入分筛选下限', min_value=EARLY_BUY_MIN, max_value=100,
+                                     value=EARLY_BUY_MIN, step=1, key='market_min_entry_score')
+            st.caption(f'{EARLY_BUY_MIN} 分起企稳试单。日线偏强、周线企稳时最多 1 件，首笔限单品预算的 15%。')
+            st.caption(f'{BUY_SCORE_MIN} 分起趋势试单，{BUY_STRONG} 分起为强信号。两档均需盘口达标，'
                        f'覆盖至少 {ACTION_COVERAGE_MIN} 分，领先至少 {ACTION_MARGIN_MIN} 分。')
         elif board == 'sell':
             only_held = st.checkbox('只看榜内已登记的持仓', key='market_only_held')
@@ -416,7 +421,7 @@ def _market_board(key, platforms, mobile):
         rows = standings(run['id'], board, term=term) if term.strip() else candidates[board]
     elif board in candidates:
         rows = _active_candidates(run['id'], board, now, term)[0] if term.strip() else candidates[board]
-        if board == 'buy' and min_buy > BUY_SCORE_MIN:
+        if board == 'buy' and min_buy > EARLY_BUY_MIN:
             rows = [row for row in rows if row['buy'] >= min_buy]
     else:
         rows = standings(run['id'], selected, include_old, term)
@@ -424,7 +429,7 @@ def _market_board(key, platforms, mobile):
     if only_held:
         rows = [row for row in rows if row['item'] in positions]
     if not rows:
-        if term.strip() or only_held or min_buy > BUY_SCORE_MIN or selected != board:
+        if term.strip() or only_held or min_buy > EARLY_BUY_MIN or selected != board:
             st.info('当前筛选条件下暂无结果，可展开「筛选与显示」调整。')
         elif not run['fresh']:
             if waiting_for_worker:

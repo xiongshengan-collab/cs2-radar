@@ -205,3 +205,10 @@ def volume_check(technical, fetched_at, versions, now):
 
 def volume_blocks(check, side, now):
     return bool(check and check['blocked_side'] == side and 0 <= now - check['fetched_at'] <= SALES_STALE)
+
+
+def early_volume_conflict(check, now):
+    if not check or not 0 <= now - check['fetched_at'] <= SALES_STALE:
+        return False
+    return any((entry.get('sales') or {}).get('direction') == 'sell'
+               for entry in check.get('periods', {}).values())

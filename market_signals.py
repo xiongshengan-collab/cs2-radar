@@ -19,6 +19,9 @@ MIN_STOCK = 5
 MAX_REFERENCE_DRIFT = 12
 ACTION_QUOTE_AGE = 1800
 BUY_SCORE_MIN = 60
+EARLY_BUY_MIN = 42
+EARLY_BUY_MAX = 59.9
+EARLY_WEEK_MAX = 12
 BUY_MAX_ADJUSTMENT = 6
 ACTION_SCORE_MIN = 50
 ACTION_COVERAGE_MIN = 70
@@ -300,11 +303,13 @@ def _totals(rules):
     return coverage, buy, sell
 
 
-def meets_action_score(side, coverage, buy, sell, buy_raw=None):
+def meets_action_score(side, coverage, buy, sell, buy_raw=None, buy_stage=None):
     points, opposing = (buy, sell) if side == 'buy' else (sell, buy)
     raw = buy if buy_raw is None else buy_raw
     margin = (raw - sell) * (1 if side == 'buy' else -1) if raw is not None and sell is not None else None
     minimum = BUY_SCORE_MIN if side == 'buy' else ACTION_SCORE_MIN
+    if side == 'buy' and buy_stage == 'early':
+        minimum = EARLY_BUY_MIN
     return (points is not None and opposing is not None and coverage >= ACTION_COVERAGE_MIN
             and points >= minimum and margin is not None and margin >= ACTION_MARGIN_MIN)
 
@@ -441,6 +446,32 @@ def market_patterns(result, technical):
     return long, patterns
 
 
+def early_week_evidence(technical, long):
+    week = technical.get('week', {})
+    chart = week.get('chart', [])
+    if (technical.get('day', {}).get('side') != 'buy' or week.get('side') != 'neutral'
+            or not long or long.get('position', 100) > 60 or len(chart) < 4):
+        return None
+    last, prior = chart[-1], chart[-2]
+    floor = min(bar['l'] for bar in chart[-4:-1])
+    ma5 = last.get('ma5')
+    if ma5 is None or last['c'] <= ma5 or last['c'] <= prior['c'] or last['l'] < floor:
+        return None
+    gain = (last['c'] / prior['c'] - 1) * 100
+    points = _points(EARLY_WEEK_MAX, gain, 0, 12, 2 / 3)
+    reason = (f'周线企稳，收盘 {last["c"]:,.2f} 高于周 MA5 {ma5:,.2f}，'
+              f'较前一周回升 {gain:.1f}%，守住前三周低点 {floor:,.2f}。')
+    return points, reason
+
+
+def early_entry_limit(technical, metric):
+    day = technical.get('day', {}).get('chart', [])
+    ceiling = metric.get('buy_ceiling')
+    if len(day) < 11 or not ceiling or not day[-1].get('ma5'):
+        return None
+    return min(ceiling, 1.03 * day[-1]['c'], 1.12 * day[-1]['ma5'])
+
+
 def confirm(result, technical):
     for period, (name, _) in TIMEFRAMES.items():
         rule = next(rule for rule in result['rules'] if rule['name'] == name)
@@ -448,11 +479,33 @@ def confirm(result, technical):
         side = observed['side']
         points = _points(rule['weight'], observed.get('strength', 0), 0, 12, .65) if side in ('buy', 'sell') else 0.
         rule.update(side=side, evidence=observed['evidence'], points=points)
-    coverage, buy, sell = _totals(result['rules'])
     long, patterns = market_patterns(result, technical)
-    result.update(coverage=coverage, buy=buy, buy_raw=buy, sell=sell, technical=technical, long=long, patterns=patterns)
     candidate = result['candidate']
+    early = early_week_evidence(technical, long) if candidate == 'buy' and result.get('buy_setup') else None
+    if early:
+        week_rule = next(rule for rule in result['rules'] if rule['name'] == '周线')
+        week_rule.update(side='buy', points=early[0], evidence=early[1])
+    coverage, buy, sell = _totals(result['rules'])
+    result.update(coverage=coverage, buy=buy, buy_raw=buy, sell=sell, technical=technical, long=long,
+                  patterns=patterns, buy_stage=None)
     if candidate is None:
+        return result
+    if early:
+        score = min(buy, EARLY_BUY_MAX)
+        result.update(buy=score, buy_stage='early')
+        metric = result['metrics']
+        limit = early_entry_limit(technical, metric)
+        if any(p['kind'] in ('distribution', 'failed_breakout') for p in patterns):
+            result.update(signal='wait', reason='周线有企稳迹象，高位回落风险仍需复核。')
+        elif limit is None or metric['ask'] > limit:
+            result.update(signal='wait', reason='周线有企稳迹象，当前在售价超过试单限价。等报价回到限价内。')
+        elif not meets_action_score(candidate, coverage, score, sell, buy, 'early'):
+            result.update(signal='wait', reason=f'周线有企稳迹象，试单需要 {EARLY_BUY_MIN} 分、'
+                          f'覆盖至少 {ACTION_COVERAGE_MIN} 分、领先至少 {ACTION_MARGIN_MIN} 分。')
+        else:
+            result.update(signal='buy',
+                          reason=f'日线偏强，{early[1]} 试单限价 {limit:,.2f}。'
+                                 f'长线结构 {long["score"]:.1f} 分，限小仓试单。')
         return result
     score = buy
     if (candidate == 'buy' and BUY_SCORE_MIN - BUY_MAX_ADJUSTMENT <= buy < BUY_SCORE_MIN
