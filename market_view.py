@@ -193,7 +193,7 @@ def _collect_details(run):
                 text=f'本轮已处理 {processed:,} / {total:,} 款' if total else '正在准备饰品目录')
     st.caption(f'已查报价 {run["checked"]:,} 档 · 最近一小时有效 {run["fresh"]:,} 款 · '
                f'等待日周线复核 {run["reviews"]:,} 款')
-    st.caption(f'SteamDT 存世量 {POPULATION_MIN:,}–{POPULATION_MAX:,} 件。每款先检查符合范围且有有效报价的最佳外观。')
+    st.caption(f'SteamDT 存世量 {POPULATION_MIN:,}–{POPULATION_MAX:,} 件。全盘跳过 StatTrak™（暗金），每款优先取有效报价的最佳外观。')
     st.caption(f'近 24 小时已核实 {run["population_cached"]:,} 档存世量 · 待查报价 {run["population_ready"]:,} 档 · '
                f'本轮超出范围 {skipped:,} 款 · 存世量未确认 {unknown:,} 款')
     st.caption(f'目录更新于 {_local_time(run["catalog_at"])}（北京时间） · 本轮卖出费率 {run["fee"]:.1%}')

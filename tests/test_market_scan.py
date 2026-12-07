@@ -116,14 +116,14 @@ class MarketQueueTests(unittest.TestCase):
         lower = 'AK-47 | A (Minimal Wear)'
         second = 'AK-47 | B (Field-Tested)'
         second_lower = 'AK-47 | B (Battle-Scarred)'
-        third = 'StatTrak™ AK-47 | A (Minimal Wear)'
-        items = {lower: '甲略磨', first: '甲崭新', second: '乙久经', second_lower: '乙战痕', third: '暗金甲', 'Case': '箱子'}
+        third = 'Souvenir AK-47 | A (Minimal Wear)'
+        items = {lower: '甲略磨', first: '甲崭新', second: '乙久经', second_lower: '乙战痕', third: '纪念品甲', 'Case': '箱子'}
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {
             'RADAR_DB': str(Path(tmp) / 'scan.sqlite3'),
         }), patch.object(scan, 'BATCH_SIZE', 2), patch.object(
             scan, 'catalog', return_value=items,
         ) as fetch:
-            self.assertEqual(list(scan.wear_groups(items.items())), ['AK-47 | A', 'AK-47 | B', 'StatTrak™ AK-47 | A'])
+            self.assertEqual(list(scan.wear_groups(items.items())), ['AK-47 | A', 'AK-47 | B', 'Souvenir AK-47 | A'])
             run_id, owner = scan._claim_run('YOUPIN', .025)
             scan._queue(None, run_id, owner)
             scan.cache_population({item: 25_000 for item in items})

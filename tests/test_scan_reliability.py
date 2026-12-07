@@ -55,6 +55,50 @@ class AlertReliabilityTests(unittest.TestCase):
         self.assertFalse(alerts.latest_alerts()[0]['is_current'])
         self.assertIsNone(alerts._claim(self.now))
 
+    def test_stattrak_legacy_queue_and_alert_are_ignored(self):
+        dark_gun = f'StatTrak™ {ITEM}'
+        dark_knife = '★ StatTrak™ Karambit | Fade (Factory New)'
+        regular_knife = dark_knife.replace('StatTrak™ ', '')
+        names = {name: name for name in (ITEM, dark_gun, dark_knife, regular_knife)}
+        self.assertEqual(set(scan.wear_groups(names.items())), {ITEM.rsplit(' (', 1)[0], regular_knife.rsplit(' (', 1)[0]})
+
+        row = dict(candidate('buy', 76), item=dark_knife, quote_at=self.now, population_at=self.now)
+        with self.connection:
+            self.connection.execute('UPDATE market_runs SET total=3 WHERE id=?', (self.run_id,))
+            for name, done, review in ((ITEM, 0, 0), (dark_gun, 0, 0), (dark_knife, 1, 1)):
+                self.connection.execute(
+                    'INSERT INTO market_wear_queue VALUES (?,?,?,?,0,?,?)',
+                    (self.run_id, name, name, json.dumps([[name, name, '崭新出厂']]), done, review),
+                )
+            self.connection.execute('INSERT INTO market_population VALUES (?,?,?)', (dark_knife, 25000, self.now))
+            self.connection.execute(
+                'INSERT INTO market_latest VALUES (?,?,?,?,0)', ('YOUPIN', dark_knife, self.run_id, dark_knife),
+            )
+            self.connection.execute(
+                'INSERT INTO market_items VALUES (?,?,?,?,?,?,?,?,?,?)',
+                (self.run_id, dark_knife, dark_knife, 'buy', self.now, 76, 0, 90, 0, '{}'),
+            )
+            self.assertFalse(alerts.record_buy_alert(self.connection, row, self.now))
+            self.connection.execute(
+                """INSERT INTO market_alerts(platform,item,label,score,quote_at,created_at,max_price,target,reason,state)
+                   VALUES (?,?,?,?,?,?,?,?,?,'pending')""",
+                ('YOUPIN', dark_knife, dark_knife, 76, self.now, self.now, '99.21', '103.79', '旧提醒'),
+            )
+
+        status = scan.progress('YOUPIN')
+        self.assertEqual((status['total'], status['processed'], status['reviews'], status['fresh']), (1, 0, 0, 0))
+        self.assertEqual(scan._pending_reviews(self.run_id, 5), [])
+        self.assertIsNone(scan._pending_population(self.run_id))
+        self.assertEqual(scan._reserve_batch(self.run_id, 'test-worker')[1], [ITEM])
+        self.assertEqual(scan.standings(self.run_id, 'buy', include_old=True), [])
+        self.assertEqual(alerts.latest_alerts(), [])
+        self.assertIsNone(alerts._claim(self.now))
+        with self.connection:
+            self.connection.execute('UPDATE market_wear_queue SET done=1 WHERE item=?', (ITEM,))
+        self.assertEqual(scan._reserve_batch(self.run_id, 'test-worker')[:2], (None, []))
+        self.assertEqual(scan.progress('YOUPIN')['state'], 'done')
+        self.assertEqual(self.connection.execute('SELECT COUNT(*) FROM market_alerts').fetchone()[0], 1)
+
     def test_recheck_retries_only_inside_original_quote_window(self):
         self.record(78)
         provider = Mock()

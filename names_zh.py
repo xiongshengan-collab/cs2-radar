@@ -23,6 +23,16 @@ DEFAULT_ITEM = 'AK-47 | Case Hardened (Field-Tested)'
 # Steam lists all five exteriors for the normal AK-47 | Point Disarray.
 KNOWN_ITEMS = (DEFAULT_ITEM, *(f'AK-47 | Point Disarray ({wear})' for wear in WEARS))
 HAN = re.compile(r'[\u3400-\u9fff]')
+STATTRAK_PREFIX = 'stattrak'
+
+
+def is_stattrak(name):
+    return name.lstrip('★ ').casefold().startswith(STATTRAK_PREFIX)
+
+
+def non_stattrak_sql(column):
+    """Filter a canonical Steam name column in a static SQL query."""
+    return f"LOWER(LTRIM({column}, '★ ')) NOT LIKE '{STATTRAK_PREFIX}%'"
 
 
 def zh(name):

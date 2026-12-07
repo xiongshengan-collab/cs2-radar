@@ -12,6 +12,7 @@ import httpx
 
 from market_population import POPULATION_MAX, POPULATION_MIN, POPULATION_TTL
 from market_signals import ACTION_QUOTE_AGE
+from names_zh import is_stattrak, non_stattrak_sql
 from radar_core import db
 from trade_plan import BUY_STRONG, trade_plan
 
@@ -21,10 +22,11 @@ RECHECK_INTERVAL = 120
 
 # An alert describes one observed price and score. A newer observation of the
 # same item can have a different entry limit even before the old price expires.
-LIVE_OBSERVATION = """
+LIVE_OBSERVATION = f"""
     FROM market_latest l JOIN market_items m ON m.run_id=l.run_id AND m.item=l.item
     JOIN market_population p ON p.item=l.item
     WHERE l.platform=a.platform AND l.item=a.item AND m.signal='buy'
+    AND {non_stattrak_sql('a.item')}
     AND m.quote_at=a.quote_at AND m.buy=a.score AND a.state NOT IN ('changed','expired')
     AND a.quote_at BETWEEN :quote_after AND :quote_before
     AND p.fetched_at BETWEEN :population_after AND :now
@@ -70,7 +72,7 @@ def push_key():
 
 
 def record_buy_alert(connection, row, now):
-    if row['signal'] != 'buy':
+    if row['signal'] != 'buy' or is_stattrak(row['item']):
         return False
     plan = trade_plan(row, now)
     if not plan['ready']:
@@ -92,11 +94,11 @@ def record_buy_alert(connection, row, now):
 
 def latest_alerts():
     with closing(_db()) as connection:
-        if not connection.execute('SELECT 1 FROM market_alerts LIMIT 1').fetchone():
+        if not connection.execute(f"SELECT 1 FROM market_alerts WHERE {non_stattrak_sql('item')} LIMIT 1").fetchone():
             return []
         return [dict(row) for row in connection.execute(
             f'SELECT a.*, EXISTS(SELECT 1 {LIVE_OBSERVATION}) AS is_current '
-            'FROM market_alerts a ORDER BY a.id DESC LIMIT 30', _bounds(time.time()),
+            f"FROM market_alerts a WHERE {non_stattrak_sql('a.item')} ORDER BY a.id DESC LIMIT 30", _bounds(time.time()),
         )]
 
 

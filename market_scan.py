@@ -17,7 +17,7 @@ from market_population import (
 from market_signals import (
     ACTION_QUOTE_AGE, BUY_SCORE_MIN, TIMEFRAMES, assess, confirm, market_patterns, reclassify_risk, trend,
 )
-from names_zh import WEARS
+from names_zh import WEARS, is_stattrak, non_stattrak_sql
 from radar_core import QUOTE_MAX_AGE, candles, db, history, quotes, save
 from steam_mcp import MCPError, call, call_klines
 from steam_open import BATCH_INTERVAL, BATCH_SIZE, CATALOG_INTERVAL, SteamOpenError, batch_prices, catalog, client
@@ -107,28 +107,30 @@ def progress(platform):
         if run['state'] in ('running', 'pausing') and run['lease_until'] <= now:
             status.update(state='paused', note='后台进程已中断，可以继续扫描。')
         status['fresh'] = connection.execute(
-            """SELECT COUNT(*) FROM market_latest l
+            f"""SELECT COUNT(*) FROM market_latest l
                JOIN market_items m ON m.run_id=l.run_id AND m.item=l.item
                JOIN market_population p ON p.item=m.item
                WHERE l.platform=? AND m.quote_at>=? AND p.fetched_at>=?
-               AND p.copies BETWEEN ? AND ?""",
+               AND p.copies BETWEEN ? AND ? AND {non_stattrak_sql('m.item')}""",
             (platform, now - QUOTE_MAX_AGE, now - POPULATION_TTL, POPULATION_MIN, POPULATION_MAX),
         ).fetchone()[0]
         status['last_quote'] = connection.execute(
-            'SELECT MAX(quote_at) FROM market_items WHERE run_id=?', (run['id'],),
+            f"SELECT MAX(quote_at) FROM market_items WHERE run_id=? AND {non_stattrak_sql('item')}", (run['id'],),
         ).fetchone()[0]
-        status['reviews'] = connection.execute(
-            'SELECT COUNT(*) FROM market_wear_queue WHERE run_id=? AND review=1', (run['id'],),
-        ).fetchone()[0]
+        status['total'], status['processed'], status['reviews'] = connection.execute(
+            f"""SELECT COUNT(*), COALESCE(SUM(done),0), COALESCE(SUM(review),0)
+                FROM market_wear_queue WHERE run_id=? AND {non_stattrak_sql('item')}""", (run['id'],),
+        ).fetchone()
         timing = connection.execute("SELECT ready_at FROM market_timing WHERE name='batch'").fetchone()
         status['next_at'] = timing['ready_at'] if timing else now
         status['population_ready'] = connection.execute(
-            """SELECT COUNT(*) FROM market_wear_queue q JOIN market_population p ON p.item=q.item
-               WHERE q.run_id=? AND q.done=0 AND p.fetched_at>=? AND p.copies BETWEEN ? AND ?""",
+            f"""SELECT COUNT(*) FROM market_wear_queue q JOIN market_population p ON p.item=q.item
+               WHERE q.run_id=? AND q.done=0 AND p.fetched_at>=? AND p.copies BETWEEN ? AND ?
+               AND {non_stattrak_sql('q.item')}""",
             (run['id'], now - POPULATION_TTL, POPULATION_MIN, POPULATION_MAX),
         ).fetchone()[0]
         status['population_cached'] = connection.execute(
-            'SELECT COUNT(*) FROM market_population WHERE fetched_at>=? AND copies IS NOT NULL',
+            f"SELECT COUNT(*) FROM market_population WHERE fetched_at>=? AND copies IS NOT NULL AND {non_stattrak_sql('item')}",
             (now - POPULATION_TTL,),
         ).fetchone()[0]
         return status
@@ -137,7 +139,7 @@ def progress(platform):
 def standings(run_id, signal, include_old=False, term='', min_buy=BUY_SCORE_MIN):
     filters = [
         'l.platform=(SELECT platform FROM market_runs WHERE id=?)',
-        'p.fetched_at>=?', 'p.copies BETWEEN ? AND ?',
+        'p.fetched_at>=?', 'p.copies BETWEEN ? AND ?', non_stattrak_sql('m.item'),
     ]
     params = [run_id, time.time() - POPULATION_TTL, POPULATION_MIN, POPULATION_MAX]
     if signal == 'patterns':
@@ -174,6 +176,8 @@ def standings(run_id, signal, include_old=False, term='', min_buy=BUY_SCORE_MIN)
 
 
 def latest_result(platform, item):
+    if is_stattrak(item):
+        return None
     with closing(_connect()) as connection:
         row = connection.execute(
             """SELECT r.fee,m.detail,p.copies,p.fetched_at FROM market_latest l
@@ -203,7 +207,7 @@ def wear_groups(items):
     groups = {}
     for item, label in items:
         family, separator, wear = item.rpartition(' (')
-        if separator and item.endswith(')') and wear[:-1] in order:
+        if separator and item.endswith(')') and wear[:-1] in order and not is_stattrak(item):
             wear = wear[:-1]
             groups.setdefault(family, []).append((order[wear], item, label, WEARS[wear]))
     return {
@@ -358,9 +362,13 @@ def _reserve_batch(run_id, owner):
         if run['state'] == 'running':
             _advance_population(connection, run_id, now)
             run = connection.execute('SELECT * FROM market_runs WHERE id=?', (run_id,)).fetchone()
-        finished_quotes = run['total'] and run['processed'] == run['total']
+        finished_quotes = run['total'] and not connection.execute(
+            f"SELECT 1 FROM market_wear_queue WHERE run_id=? AND done=0 AND {non_stattrak_sql('item')} LIMIT 1",
+            (run_id,),
+        ).fetchone()
         if finished_quotes and not connection.execute(
-            'SELECT 1 FROM market_wear_queue WHERE run_id=? AND review=1 LIMIT 1', (run_id,),
+            f"SELECT 1 FROM market_wear_queue WHERE run_id=? AND review=1 AND {non_stattrak_sql('item')} LIMIT 1",
+            (run_id,),
         ).fetchone():
             connection.execute("UPDATE market_runs SET state='done', lease_until=0 WHERE id=?", (run_id,))
             return None, [], 0
@@ -374,8 +382,9 @@ def _reserve_batch(run_id, owner):
         if timing and timing['ready_at'] > now:
             return run, [], timing['ready_at'] - now
         rows = connection.execute(
-            """SELECT q.item FROM market_wear_queue q JOIN market_population p ON p.item=q.item
+            f"""SELECT q.item FROM market_wear_queue q JOIN market_population p ON p.item=q.item
                WHERE q.run_id=? AND q.done=0 AND p.fetched_at>=? AND p.copies BETWEEN ? AND ?
+               AND {non_stattrak_sql('q.item')}
                ORDER BY q.family LIMIT ?""",
             (run_id, now - POPULATION_TTL, POPULATION_MIN, POPULATION_MAX, BATCH_SIZE),
         ).fetchall()
@@ -391,10 +400,10 @@ def _reserve_batch(run_id, owner):
 
 def _advance_population(connection, run_id, now):
     rejected = connection.execute(
-        """SELECT q.family,q.choices,q.step,p.copies FROM market_wear_queue q
+        f"""SELECT q.family,q.choices,q.step,p.copies FROM market_wear_queue q
            JOIN market_population p ON p.item=q.item
            WHERE q.run_id=? AND q.done=0 AND p.fetched_at>=?
-           AND (p.copies IS NULL OR p.copies<? OR p.copies>?)
+           AND (p.copies IS NULL OR p.copies<? OR p.copies>?) AND {non_stattrak_sql('q.item')}
            LIMIT 500""", (run_id, now - POPULATION_TTL, POPULATION_MIN, POPULATION_MAX),
     ).fetchall()
     completed = skipped = unknown = 0
@@ -433,8 +442,9 @@ def _advance_population(connection, run_id, now):
 
 def _uncached_item(connection, run_id, now):
     row = connection.execute(
-        """SELECT q.item FROM market_wear_queue q LEFT JOIN market_population p ON p.item=q.item
+        f"""SELECT q.item FROM market_wear_queue q LEFT JOIN market_population p ON p.item=q.item
            WHERE q.run_id=? AND q.done=0 AND (p.fetched_at IS NULL OR p.fetched_at<?)
+           AND {non_stattrak_sql('q.item')}
            ORDER BY q.family LIMIT 1""",
         (run_id, now - POPULATION_TTL),
     ).fetchone()
@@ -592,9 +602,9 @@ def inspect_item(key, name, platform, fee):
 def _pending_reviews(run_id, limit):
     with closing(_connect()) as connection:
         return connection.execute(
-            """SELECT m.item,m.detail FROM market_wear_queue q
+            f"""SELECT m.item,m.detail FROM market_wear_queue q
                JOIN market_items m ON m.run_id=q.run_id AND m.item=q.item
-               WHERE q.run_id=? AND q.review=1
+               WHERE q.run_id=? AND q.review=1 AND {non_stattrak_sql('q.item')}
                ORDER BY m.signal='review' DESC, m.quote_at, m.item LIMIT ?""", (run_id, limit),
         ).fetchall()
 
@@ -661,8 +671,9 @@ def update_risk_labels():
     with closing(_connect()) as connection, connection:
         connection.execute('BEGIN IMMEDIATE')
         rows = connection.execute(
-            """SELECT m.run_id,m.item,m.detail FROM market_latest l
-               JOIN market_items m ON m.run_id=l.run_id AND m.item=l.item WHERE m.signal='risk'""",
+            f"""SELECT m.run_id,m.item,m.detail FROM market_latest l
+               JOIN market_items m ON m.run_id=l.run_id AND m.item=l.item
+               WHERE m.signal='risk' AND {non_stattrak_sql('m.item')}""",
         ).fetchall()
         for row in rows:
             result = json.loads(row['detail'])
