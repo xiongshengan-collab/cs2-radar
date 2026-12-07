@@ -22,12 +22,17 @@ from market_signals import (
 from names_zh import WEARS, is_stattrak, non_stattrak_sql
 from radar_core import QUOTE_MAX_AGE, candles, db, history, quotes, save, snapshot_rows, write_snapshots
 from steam_mcp import MCPError, call, call_klines
-from steam_open import BATCH_INTERVAL, BATCH_SIZE, CATALOG_INTERVAL, SteamOpenError, batch_prices, catalog, client
+from steam_open import (
+    BATCH_INTERVAL, BATCH_SIZE, CATALOG_INTERVAL, SteamOpenError, batch_prices, catalog, client,
+    item_klines, item_prices,
+)
 from steam_watch import next_position, sync_steam
 from public_inventory import InventoryError
 from trade_plan import BUY_STRONG, trade_plan
 
 LEASE_SECONDS = 180
+OPEN_KLINE_INTERVAL = .65
+MCP_KLINE_COOLDOWN = 300
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS market_catalog (
@@ -665,6 +670,7 @@ def _read_technical_group(key, names, platform, schemas):
             if isinstance(reply, MCPError):
                 raise reply
             result = trend(candles(reply), granularity, now)
+            result['source'] = 'SteamDT MCP'
         except (MCPError, ValueError) as exc:
             if isinstance(exc, MCPError) and (exc.retryable or exc.blocked):
                 raise
@@ -673,13 +679,60 @@ def _read_technical_group(key, names, platform, schemas):
     return analysis
 
 
+def _mcp_temporarily_unavailable(exc):
+    return exc.retryable or '配额' in str(exc)
+
+
+def _read_open_technical(api, names, platform):
+    analysis = {}
+    now = time.time()
+    for name in names:
+        analysis[name] = {}
+        for period in TIMEFRAMES:
+            try:
+                frame = candles(item_klines(api, name, platform, period))
+                result = trend(frame, period, now)
+            except (SteamOpenError, ValueError) as exc:
+                if isinstance(exc, SteamOpenError) and (exc.retryable or exc.rate_limited):
+                    raise
+                result = {'side': 'missing', 'evidence': str(exc), 'chart': []}
+            finally:
+                time.sleep(OPEN_KLINE_INTERVAL)
+            analysis[name][period] = dict(result, source='SteamDT 开放接口')
+    return analysis
+
+
 def inspect_item(key, name, platform, fee):
-    schemas = call(key)
-    data = call(key, 'get_item_prices', {'marketHashName': name}, schemas=schemas)
+    schemas = None
+    use_open = False
+    try:
+        schemas = call(key)
+        data = call(key, 'get_item_prices', {'marketHashName': name}, schemas=schemas)
+    except MCPError as exc:
+        if not _mcp_temporarily_unavailable(exc):
+            raise
+        use_open = True
+        try:
+            with client(key) as api:
+                data = item_prices(api, name)
+        except SteamOpenError as fallback:
+            raise MCPError(str(fallback), retryable=fallback.retryable or fallback.rate_limited) from None
     frame = quotes(data)
     result = assess(frame, platform, history(name, platform), fee)
     save(name, frame.loc[frame.platform == platform])
-    technical = _read_technical_group(key, [name], platform, schemas)[name]
+    if not use_open:
+        try:
+            technical = _read_technical_group(key, [name], platform, schemas)[name]
+        except MCPError as exc:
+            if not _mcp_temporarily_unavailable(exc):
+                raise
+            use_open = True
+    if use_open:
+        try:
+            with client(key) as api:
+                technical = _read_open_technical(api, [name], platform)[name]
+        except SteamOpenError as exc:
+            raise MCPError(str(exc), retryable=exc.retryable or exc.rate_limited) from None
     if result['rules']:
         return confirm(result, technical)
     long, patterns = market_patterns(result, technical)
@@ -843,6 +896,7 @@ def _run(key, run_id, owner, *, until=None):
             _queue(api, run_id, owner)
             failures = 0
             schemas = None
+            use_open_until = 0
             review_ready_at = 0
             alert_check_at = 0
             holding_check_at = 0
@@ -885,11 +939,19 @@ def _run(key, run_id, owner, *, until=None):
                             _finish_review(run_id, owner, row['item'], result)
                     if recent:
                         try:
-                            if schemas is None:
-                                schemas = call(key)
-                            read = _read_technical_group(key, list(recent), run['platform'], schemas)
+                            if time.time() < use_open_until:
+                                read = _read_open_technical(api, recent, run['platform'])
+                            else:
+                                if schemas is None:
+                                    schemas = call(key)
+                                read = _read_technical_group(key, list(recent), run['platform'], schemas)
                         except MCPError as exc:
-                            if exc.retryable or '配额' in str(exc):
+                            if _mcp_temporarily_unavailable(exc):
+                                use_open_until = time.time() + MCP_KLINE_COOLDOWN
+                                continue
+                            raise
+                        except SteamOpenError as exc:
+                            if exc.retryable or exc.rate_limited:
                                 review_ready_at = time.time() + BATCH_INTERVAL
                                 continue
                             raise

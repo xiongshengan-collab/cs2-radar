@@ -74,6 +74,24 @@ def catalog(api):
     return items
 
 
+def item_prices(api, name):
+    return _request(api, 'GET', '/open/cs2/v1/price/single', params={'marketHashName': name})
+
+
+def item_klines(api, name, platform, period):
+    rows = _request(api, 'POST', '/open/cs2/item/v1/kline', json={
+        'marketHashName': name, 'platform': platform, 'type': {'day': 2, 'week': 3}[period],
+    })
+    points = []
+    for row in rows:
+        if isinstance(row, list) and len(row) >= 5:
+            timestamp, opening, close, high, low = row[:5]
+            points.append(dict(timestamp=timestamp, open=opening, close=close, high=high, low=low))
+    if rows and not points:
+        raise ValueError('SteamDT 开放接口的日周线格式不符。')
+    return {'points': points}
+
+
 def batch_prices(api, names):
     if not 1 <= len(names) <= BATCH_SIZE:
         raise ValueError('批量报价请求需要 1 至 100 个饰品。')

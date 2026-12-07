@@ -38,6 +38,8 @@ def _technical_charts(technical, item):
         st.markdown(f'**{label}** · {data["evidence"]}')
         if data.get('structure'):
             st.caption(data['structure'])
+        if data.get('source'):
+            st.caption(f'数据来源 · {data["source"]}')
         if not data['chart']:
             continue
         frame = pd.DataFrame(data['chart'])

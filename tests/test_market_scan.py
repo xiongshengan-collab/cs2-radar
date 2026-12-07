@@ -1,3 +1,4 @@
+import json
 import os
 import tempfile
 import time
@@ -12,6 +13,7 @@ import pandas as pd
 import market_scan as scan
 from market_signals import BUY_SCORE_MIN, WEIGHTS, assess, confirm, market_patterns, reclassify_risk, trend
 from radar_core import candles, quotes, save
+from steam_mcp import MCPError
 
 NOW = pd.Timestamp('2026-12-07 16:00:00', tz='Asia/Shanghai').timestamp()
 
@@ -56,6 +58,37 @@ class MarketSignalTests(unittest.TestCase):
             with self.assertRaises(scan.SteamOpenError) as rejected:
                 scan.batch_prices(api, ['AK-47 | A (Factory New)'])
         self.assertTrue(rejected.exception.retryable)
+
+    def test_item_inspection_uses_open_prices_and_daily_weekly_when_mcp_is_limited(self):
+        now = int(time.time())
+        item = 'Nova | Moon in Libra (Factory New)'
+        requested = []
+
+        def respond(request):
+            if request.url.path.endswith('/price/single'):
+                self.assertEqual(request.url.params.get('marketHashName'), item)
+                data = [row | {'updateTime': now} for row in book()]
+            else:
+                query = json.loads(request.content)
+                self.assertEqual((query['marketHashName'], query['platform']), (item, 'YOUPIN'))
+                requested.append(query['type'])
+                days = {2: 1, 3: 7}[query['type']]
+                data = [[now - days * ago * 86400, 98, 101, 110, 95] for ago in range(30, 0, -1)]
+            return httpx.Response(200, json={'success': True, 'data': data})
+
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {
+            'RADAR_DB': str(Path(tmp) / 'scan.sqlite3'),
+        }), patch.object(scan, 'call', side_effect=MCPError('SteamDT 已达到调用配额。', blocked=True)), patch.object(
+            scan, 'OPEN_KLINE_INTERVAL', 0,
+        ), patch.object(scan, 'client', side_effect=lambda _key: httpx.Client(
+            base_url='https://open.steamdt.com', transport=httpx.MockTransport(respond),
+        )):
+            result = scan.inspect_item('test', item, 'YOUPIN', .025)
+        self.assertEqual(requested, [2, 3])
+        for observed in result['technical'].values():
+            self.assertEqual(observed['source'], 'SteamDT 开放接口')
+            self.assertEqual(observed['chart'][-1]['c'], 101)
+            self.assertEqual(observed['chart'][-1]['h'], 110)
 
     def test_buy_needs_daily_and_weekly_confirmation(self):
         reviewed = assess(quotes(book(ask=88, demand=60, bid=87), now=NOW), 'YOUPIN', pd.DataFrame(), .025)
