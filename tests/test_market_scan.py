@@ -6,6 +6,7 @@ from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
+import httpx
 import pandas as pd
 
 import market_scan as scan
@@ -46,6 +47,15 @@ class MarketSignalTests(unittest.TestCase):
         self.assertGreater(result['buy'], 0)
         self.assertIs(result['needs_review'], False)
         self.assertIn('"needs_review": false', scan._result_fields(result)[-1])
+
+    def test_batch_business_error_4005_leaves_request_retryable(self):
+        def blocked(_request):
+            return httpx.Response(200, json={'success': False, 'errorCode': 4005})
+
+        with httpx.Client(base_url='https://open.steamdt.com', transport=httpx.MockTransport(blocked)) as api:
+            with self.assertRaises(scan.SteamOpenError) as rejected:
+                scan.batch_prices(api, ['AK-47 | A (Factory New)'])
+        self.assertTrue(rejected.exception.retryable)
 
     def test_buy_needs_daily_and_weekly_confirmation(self):
         reviewed = assess(quotes(book(ask=88, demand=60, bid=87), now=NOW), 'YOUPIN', pd.DataFrame(), .025)

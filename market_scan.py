@@ -596,7 +596,8 @@ def _commit_batch(run_id, owner, results, snapshots):
             snapshots,
         )
         connection.execute(
-            'UPDATE market_runs SET processed=processed+?, valid=valid+?, lease_until=? WHERE id=?',
+            """UPDATE market_runs SET processed=processed+?, valid=valid+?, lease_until=?,
+                      note=CASE WHEN note LIKE '%将自动重试这批报价。' THEN '' ELSE note END WHERE id=?""",
             (done, valid, time.time() + LEASE_SECONDS, run_id),
         )
         connection.execute('UPDATE market_wear_runs SET checked=checked+? WHERE run_id=?', (len(results), run_id))

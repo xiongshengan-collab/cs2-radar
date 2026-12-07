@@ -49,6 +49,9 @@ def _request(api, method, path, **kwargs):
             raise SteamOpenError('SteamDT 接口达到调用限额。', rate_limited=True)
         if code == '4001' or any(word in message for word in ('app-key', 'api key', '权限')):
             raise SteamOpenError('SteamDT 拒绝 API Key 或接口权限。')
+        if code == '4005' and path == '/open/cs2/v1/price/batch':
+            # This response can clear on a later request with the same items.
+            raise SteamOpenError('SteamDT 暂未返回批量报价（4005）。', retryable=True)
         code = code if code.isascii() and code.isdigit() and len(code) <= 6 else '未知'
         raise SteamOpenError(f'SteamDT 开放平台返回业务错误（代码 {code}）。')
     items = body.get('data')
