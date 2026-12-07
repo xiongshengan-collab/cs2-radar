@@ -75,7 +75,7 @@ STYLE = """
     .stApp [role="radiogroup"] { flex-wrap: wrap; }
     .stApp input, .stApp textarea { font-size: 16px; }
     .st-key-scan_controls [data-testid="stHorizontalBlock"] {
-        display: grid; grid-template-columns: minmax(0,3fr) minmax(5.5rem,1fr); align-items: end; gap: .45rem;
+        display: grid; grid-template-columns: minmax(0,1fr) minmax(7rem,auto); align-items: end; gap: .45rem;
     }
     .st-key-scan_controls [data-testid="stColumn"] { width: auto !important; min-width: 0 !important; }
     .st-key-scan_metrics [data-testid="stHorizontalBlock"] { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: .35rem; }
