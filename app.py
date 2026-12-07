@@ -192,10 +192,12 @@ def show_quotes(frame, quote, changes):
     rows.loc[~rows['bid_valid'] | (rows['biddingCount'] == 0), 'biddingPrice'] = None
     fields = {
         'platform': '平台', 'sellPrice': '在售价', 'sellCount': '在售量', 'biddingPrice': '求购价',
-        'biddingCount': '求购量', 'updateTime': '更新时间（北京时间）', 'spread': '价差 %',
-        'demand_ratio': '求购量 ÷ 在售量', 'status': '报价状态',
+        'biddingCount': '接口求购量', 'effective_demand': '近价求购参考量',
+        'updateTime': '更新时间（北京时间）', 'spread': '价差 %',
+        'demand_ratio': '近价求购 ÷ 在售量', 'status': '报价状态',
     }
     st.dataframe(rows[list(fields)].rename(columns=fields), hide_index=True)
+    st.caption('求购价低于最低在售价的幅度在 5% 以内时，才采用接口求购数量。平台分档数量需在挂单页核对。')
     if quote is None or not quote.valid:
         return
     if not changes:
@@ -208,8 +210,8 @@ def show_quotes(frame, quote, changes):
         alerts = change.get('alerts')
         table.append({
             '比较窗口': f'{hours} 小时', '实际间隔（小时）': change.get('elapsed_hours'),
-            '在售变化（件）': change.get('supply'), '求购变化（件）': change.get('demand'),
-            '在售变化 %': change.get('supply_pct'), '求购变化 %': change.get('demand_pct'),
+            '在售变化（件）': change.get('supply'), '近价求购变化（件）': change.get('demand'),
+            '在售变化 %': change.get('supply_pct'), '近价求购变化 %': change.get('demand_pct'),
             '在售价变化 %': change.get('price_pct'),
             '供需预警': '、'.join(alerts) if alerts else ('无' if change else '历史不足'),
         })

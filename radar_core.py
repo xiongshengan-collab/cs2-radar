@@ -11,10 +11,11 @@ import pandas as pd
 QUOTE_MAX_AGE = 3600
 FUTURE_TOLERANCE = 300
 WINDOWS = {1: 30 * 60, 24: 2 * 3600}
+MAX_EFFECTIVE_SPREAD = 5
 CANDLE_COLUMNS = ['t', 'o', 'h', 'l', 'c']
 QUOTE_COLUMNS = [
     'platform', 'platformItemId', 'sellPrice', 'sellCount', 'biddingPrice', 'biddingCount',
-    'updateTime', 'valid', 'bid_valid', 'spread', 'demand_ratio', 'status',
+    'updateTime', 'valid', 'bid_valid', 'spread', 'effective_demand', 'demand_ratio', 'status',
 ]
 WEIGHTS = {
     'MACD': 10, 'RSI': 10, 'KDJ': 10, '均线': 10, '布林带': 10, '支撑与压力': 10,
@@ -100,7 +101,10 @@ def quotes(data, now=None):
             (demand == 0 and bid == 0) or (demand > 0 and 0.5 <= bid / price <= 1)
         )
         spread = 100 * (1 - bid / price) if bid_valid and demand > 0 else None
-        ratio = demand / supply if bid_valid and supply else None
+        effective_demand = demand if bid_valid and (
+            demand == 0 or round(spread, 8) <= MAX_EFFECTIVE_SPREAD
+        ) else None
+        ratio = effective_demand / supply if effective_demand is not None and supply else None
         status = '有效'
         if not fresh:
             status = '更新时间缺失、过期或超前'
@@ -110,13 +114,15 @@ def quotes(data, now=None):
             status = '求购价格或数量无效'
         elif demand == 0:
             status = '暂无求购'
+        elif effective_demand is None:
+            status = '求购价距在售价超过 5%'
         previous = platforms.get(platform)
         if previous is None or (timestamp or 0) >= (previous['updateTime'] or 0):
             platforms[platform] = {
                 'platform': platform, 'platformItemId': quote.get('platformItemId'),
                 'sellPrice': price, 'sellCount': supply, 'biddingPrice': bid, 'biddingCount': demand,
                 'updateTime': timestamp, 'valid': valid, 'bid_valid': bid_valid,
-                'spread': spread, 'demand_ratio': ratio, 'status': status,
+                'spread': spread, 'effective_demand': effective_demand, 'demand_ratio': ratio, 'status': status,
             }
     return pd.DataFrame(list(platforms.values()), columns=QUOTE_COLUMNS)
 
@@ -128,32 +134,54 @@ def db():
             item TEXT, platform TEXT, t INTEGER, price REAL, supply INTEGER, demand INTEGER,
             PRIMARY KEY(item, platform, t)
         )''')
+        connection.execute('''CREATE TABLE IF NOT EXISTS snapshot_near_orders (
+            item TEXT NOT NULL, platform TEXT NOT NULL, t INTEGER NOT NULL, demand INTEGER NOT NULL,
+            PRIMARY KEY(item, platform, t)
+        ) WITHOUT ROWID''')
     except Exception:
         connection.close()
         raise
     return connection
 
 
-def save(name, frame):
-    rows = [
+def snapshot_rows(name, frame):
+    return [
         (name, row.platform, int(row.updateTime), float(row.sellPrice), int(row.sellCount),
-         int(row.biddingCount) if row.bid_valid else None)
+         int(row.biddingCount) if row.bid_valid else None,
+         int(row.effective_demand) if pd.notna(row.effective_demand) else None)
         for row in frame.itertuples() if row.valid
     ]
+
+
+def write_snapshots(connection, rows):
+    cursor = connection.executemany(
+        'INSERT OR IGNORE INTO snapshots(item, platform, t, price, supply, demand) '
+        'VALUES (?, ?, ?, ?, ?, ?)', (row[:6] for row in rows),
+    )
+    connection.executemany(
+        '''INSERT OR IGNORE INTO snapshot_near_orders
+           SELECT ?,?,?,? WHERE EXISTS (
+               SELECT 1 FROM snapshots WHERE item=? AND platform=? AND t=? AND price=? AND supply=? AND demand=?
+           )''',
+        ((*row[:3], row[6], *row[:6]) for row in rows if row[6] is not None),
+    )
+    return cursor.rowcount
+
+
+def save(name, frame):
+    rows = snapshot_rows(name, frame)
     if not rows:
         return 0
     with closing(db()) as connection, connection:
-        cursor = connection.executemany(
-            'INSERT OR IGNORE INTO snapshots(item, platform, t, price, supply, demand) '
-            'VALUES (?, ?, ?, ?, ?, ?)', rows,
-        )
-        return cursor.rowcount
+        return write_snapshots(connection, rows)
 
 
 def history(name, platform):
     with closing(db()) as connection:
         return pd.read_sql_query(
-            'SELECT * FROM snapshots WHERE item=? AND platform=? ORDER BY t',
+            '''SELECT s.*, n.demand AS near_demand FROM snapshots s
+               LEFT JOIN snapshot_near_orders n USING (item, platform, t)
+               WHERE s.item=? AND s.platform=? ORDER BY s.t''',
             connection, params=(name, platform),
         )
 
@@ -228,10 +256,11 @@ def flow_changes(history_frame, quote):
             continue
         old = baseline.iloc[-1]
         supply = _delta(quote.sellCount, old.supply)
-        demand = _delta(quote.biddingCount, old.demand) if quote.bid_valid else None
+        prior_demand = old.get('near_demand')
+        demand = _delta(quote.effective_demand, prior_demand)
         price_pct = _pct(_delta(quote.sellPrice, old.price), old.price)
         supply_pct = _pct(supply, old.supply)
-        demand_pct = _pct(demand, old.demand)
+        demand_pct = _pct(demand, prior_demand)
         alerts = []
         if supply_pct is not None and price_pct is not None and (
             abs(price_pct) >= 3 and abs(supply_pct) >= 10 and price_pct * supply_pct > 0
@@ -242,6 +271,7 @@ def flow_changes(history_frame, quote):
                 alerts.append(f'{label}{"激增" if count > 0 else "骤减"}')
         changes[hours] = {
             'elapsed_hours': (quote.updateTime - old.t) / 3600,
+            'baseline_at': int(old.t), 'baseline_supply': old.supply,
             'supply': supply, 'demand': demand, 'price_pct': price_pct,
             'supply_pct': supply_pct, 'demand_pct': demand_pct, 'alerts': alerts,
         }

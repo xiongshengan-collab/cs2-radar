@@ -10,10 +10,10 @@ import streamlit as st
 from inventory import holdings
 from inventory_view import purchase_form
 from market_population import POPULATION_MAX, POPULATION_MIN, item_url
-from market_scan import inspect_item, pause_scan, progress, standings, start_scan
+from market_scan import inspect_item, pause_scan, progress, standings, start_scan, supply_observations
 from market_signals import (
     ACTION_COVERAGE_MIN, ACTION_MARGIN_MIN, ACTION_QUOTE_AGE, ACTION_SCORE_MIN,
-    BUY_SCORE_MIN, SIGNALS, TIMEFRAMES, meets_action_score,
+    BUY_SCORE_MIN, SIGNALS, SUPPLY_STATES, SUPPLY_WINDOWS, TIMEFRAMES, meets_action_score,
 )
 from radar_core import QUOTE_MAX_AGE
 from steam_mcp import MCPError
@@ -21,7 +21,8 @@ from trade_plan import BUY_STRONG, trade_plan
 from trade_plan_view import show_trade_plan
 
 STATE = {'running': '扫描中', 'pausing': '当前批次结束后暂停', 'paused': '已暂停', 'done': '已完成'}
-BOARDS = {'买入候选': 'buy', '出手候选': 'sell', '全部结果': 'all'}
+BOARDS = {'买入候选': 'buy', '折价观察': 'watch', '在售异动': 'supply', '出手候选': 'sell', '全部结果': 'all'}
+TREND_LABELS = {'buy': '偏强', 'sell': '偏弱', 'neutral': '方向未确认', 'missing': '待核验'}
 
 
 def _local_time(timestamp):
@@ -35,6 +36,8 @@ def _technical_charts(technical, item):
     for period, (label, _) in TIMEFRAMES.items():
         data = technical[period]
         st.markdown(f'**{label}** · {data["evidence"]}')
+        if data.get('structure'):
+            st.caption(data['structure'])
         if not data['chart']:
             continue
         frame = pd.DataFrame(data['chart'])
@@ -52,9 +55,43 @@ def _judgment(row, now):
     if row['signal'] in ('buy', 'sell'):
         if row['quote_at'] is None or now - row['quote_at'] > ACTION_QUOTE_AGE:
             return '需复核报价'
-        if not meets_action_score(row['signal'], row['coverage'], row['buy'], row['sell']):
+        if not meets_action_score(row['signal'], row['coverage'], row['buy'], row['sell'], row.get('buy_raw')):
             return SIGNALS['wait']
+    if (row.get('buy_setup') and row['signal'] in ('wait', 'review') and row['quote_at'] is not None
+            and now - row['quote_at'] <= ACTION_QUOTE_AGE):
+        return '折价观察'
     return SIGNALS[row['signal']]
+
+
+def _supply_table(rows):
+    return [{
+        '饰品': row['label'], '观察': SUPPLY_STATES[row['kind']],
+        '在售件数': f'{row["old_supply"]:,} → {row["supply"]:,}',
+        '在售变化': f'{row["supply"] - row["old_supply"]:+,} 件（{row["supply_pct"]:+.1f}%）',
+        '在售价变化': '缺失' if row['price_pct'] is None else f'{row["price_pct"]:+.1f}%',
+        '近价求购变化': '缺失' if row['demand_delta'] is None else f'{row["demand_delta"]:+,} 件',
+        '基准时间': _local_time(row['baseline_at']), '记录时间': _local_time(row['quote_at']),
+    } for row in rows]
+
+
+def _supply_board(platform, now, detail_key):
+    st.caption('在售件数来自同平台、同外观的两份报价快照。价格和近价求购能相互印证时，优先复核日周线。')
+    hours = st.radio('比较窗口', list(SUPPLY_WINDOWS), format_func=lambda h: f'{h} 小时', horizontal=True)
+    days = st.radio('记录范围', [1, 7], format_func=lambda d: f'近 {d} 天', horizontal=True)
+    count, pct = SUPPLY_WINDOWS[hours]
+    st.caption(f'在售增减至少 {count} 件且达到 {pct}%。下方时间均为北京时间。')
+    term = st.text_input('搜索异动饰品')
+    since = now - days * 86400
+    rows = supply_observations(platform, hours, since, term=term)
+    if not rows:
+        st.info('此窗口暂无达到阈值的在售异动记录。扫描持续积累同外观快照。')
+        return
+    st.dataframe(_supply_table(rows), hide_index=True)
+    labels = {row['item']: row['label'] for row in rows}
+    item = st.selectbox('查看该外观的异动记录', labels, index=None, format_func=labels.get)
+    if item:
+        st.button('查看报价和日周线', on_click=_set_detail, args=(detail_key, item), key=f'{detail_key}_chart')
+        st.dataframe(_supply_table(supply_observations(platform, hours, since, item=item)), hide_index=True)
 
 
 def _inspection_matches(cached, identity, row, now):
@@ -106,12 +143,14 @@ def _reason_card(row, current_run, key, position):
         st.caption(f'从 {row["first_wear"]} 向下查了 {row["wear_attempts"]} 档，当前外观为 {row["wear"]}。')
     metric = row['metrics']
     summary = {
-        '在售价': metric.get('ask'), '有效求购价': metric.get('bid'),
+        '在售价': metric.get('ask'), '接口求购价': metric.get('bid'),
         '接口在售量': metric.get('raw_supply'), '接口求购量': metric.get('raw_demand'),
+        '近价求购参考量': metric.get('demand'),
         '参考买入上限': metric.get('buy_ceiling'),
         '按求购价估算净收入': metric.get('net_bid'), '买入后保本挂牌价': metric.get('break_even'),
     }
     st.dataframe(pd.DataFrame([summary]).round(2), hide_index=True)
+    st.caption('近价求购参考量筛选距最低在售价 5% 以内的报价。实际可接数量需到平台逐档核对。')
     st.caption(f'平台报价更新于 {_local_time(metric.get("source_time"))}（北京时间） · 卖出费率 {row["fee"]:.1%}')
     if metric.get('net_bid') is not None:
         cost = st.number_input('每件实际买入总成本（选填）', min_value=0.0, step=1.0, key=f'market_cost_{row["item"]}')
@@ -119,6 +158,9 @@ def _reason_card(row, current_run, key, position):
             difference = metric['net_bid'] - cost
             st.caption(f'按当前求购报价扣费估算，每件盈亏 {difference:+,.2f}（{difference / cost:+.1%}）。')
     if row['rules']:
+        raw = row.get('buy_raw')
+        if raw is not None and row['buy'] != raw:
+            st.caption(f'原始买入分 {raw:.1f} · 有效项覆盖 {row["coverage"]}/100 · 缺项校正后 {row["buy"]:.1f} 分。')
         st.dataframe([{
             '规则': rule['name'], '权重': rule['weight'],
             '买入分': rule['points'] if rule['side'] == 'buy' else 0 if rule['side'] != 'missing' else None,
@@ -136,6 +178,22 @@ def _reason_card(row, current_run, key, position):
         st.caption('盘面迹象来自报价、挂单快照和 K 线，无法确认交易者身份或操作意图。')
     technical = row.get('technical')
     if technical is not None:
+        events = row.get('supply_events', [])
+        if events:
+            for event in events:
+                st.caption(f'{event["hours"]} 小时 · {SUPPLY_STATES[event["kind"]]} · 在售 '
+                           f'{event["old_supply"]:,} → {event["supply"]:,} 件（{event["supply_pct"]:+.1f}%）')
+            kinds = {event['kind'] for event in events}
+            daily, weekly = technical['day']['side'], technical['week']['side']
+            if 'support' in kinds and 'pressure' in kinds:
+                st.info('两个时间窗口的盘口出现反向变化，继续核对是否持续。')
+            elif 'support' in kinds:
+                st.info('近价求购和在售变化与日周线转强一致，下一步核对限价和长线。'
+                        if daily == weekly == 'buy' else '盘口出现承接，日周线尚未共同转强，继续观察支撑。')
+            elif 'pressure' in kinds:
+                st.info('供给压力与日周线偏弱一致，持仓下一步核对可交易数量和扣费价格。'
+                        if daily == weekly == 'sell' else '盘口出现供给压力，日周线尚未共同转弱，继续观察压力位。')
+        st.caption('SteamDT 日线和周线仅提供价格。实际成交量暂无可用数据。')
         _technical_charts(technical, row['item'])
 
 
@@ -170,7 +228,12 @@ def _candidate_cards(rows, now, view_key, positions):
                     st.write(f'{title} · {plan["summary"]}')
                 else:
                     st.write(row['reason'])
-                st.caption(f'在售 {ask} · 有效求购 {bid} · 报价 {_local_time(row["quote_at"])}')
+                    if judgment == '折价观察':
+                        trends = row.get('technical') or {}
+                        labels = [f'{label}{TREND_LABELS[trends.get(period, {}).get("side", "missing")]}'
+                                  for period, (label, _) in TIMEFRAMES.items()]
+                        st.caption(f'参考限价 ¥{metric["buy_ceiling"]:,.2f} · ' + ' · '.join(labels))
+                st.caption(f'在售 {ask} · 求购 {bid} · 报价 {_local_time(row["quote_at"])}')
                 held = positions.get(row['item'], {}).get('quantity', 0)
                 if held:
                     st.caption(f'已登记持仓 {held:,} 件')
@@ -234,7 +297,7 @@ def _comparison_table(rows, now, view_key):
         '存世量': row['population'], '长线分': row['long']['score'] if row.get('long') else None,
         '盘面迹象': '、'.join(pattern['label'] for pattern in row.get('patterns', [])),
         '在售价': row['metrics'].get('ask'), '接口在售量': row['metrics'].get('raw_supply'),
-        '接口求购量': row['metrics'].get('raw_demand'),
+        '近价求购参考量': row['metrics'].get('demand'),
         '报价时间': _local_time(row['metrics'].get('source_time')), '理由': row['reason'],
     } for row in rows], hide_index=True)
 
@@ -281,10 +344,14 @@ def _market_board(key, platforms, mobile):
     candidates = {}
     board_names = {}
     for label, side in BOARDS.items():
-        if side == 'all':
+        if side in ('all', 'supply'):
             board_names[label] = label
             continue
-        candidates[side], capped = _active_candidates(run['id'], side, now)
+        if side == 'watch':
+            candidates[side] = standings(run['id'], side)
+            capped = len(candidates[side]) == 100
+        else:
+            candidates[side], capped = _active_candidates(run['id'], side, now)
         count = len(candidates[side])
         board_names[label] = f'{label}  {count}' + ('+' if capped else '')
     with st.container(key='scan_board'):
@@ -305,14 +372,20 @@ def _market_board(key, platforms, mobile):
         row = next((saved for saved in records if saved['item'] == detail), None)
         if row is None:
             st.info('此确切外观已不在当前存世量范围或最新榜单。可在「饰品查询」核对完整 Steam 市场名。')
+            st.link_button('SteamDT 饰品详情', item_url(detail))
         else:
             positions = {p['item']: p for p in holdings()}
             _reason_card(row, run, key, positions.get(row['item']))
         return
 
+    if board == 'supply':
+        _supply_board(platform, now, detail_key)
+        return
+    if board == 'watch':
+        st.caption('低于参考限价且退出差额达标。等待日线、周线、长线和评分共同确认后，再查看试单计划。')
     with st.expander('筛选与显示'):
         term = st.text_input('按中文或 Steam 市场名搜索', key=f'market_search_{platform}_{board}')
-        show_cards = st.toggle('卡片视图', value=mobile or board in ('buy', 'sell'), key=f'market_cards_{board}')
+        show_cards = st.toggle('卡片视图', value=mobile or board in ('buy', 'sell', 'watch'), key=f'market_cards_{board}')
         selected, include_old = board, False
         min_buy = BUY_SCORE_MIN
         only_held = False
@@ -324,13 +397,15 @@ def _market_board(key, platforms, mobile):
         elif board == 'sell':
             only_held = st.checkbox('只看榜内已登记的持仓', key='market_only_held')
             st.caption(f'出手分至少 {ACTION_SCORE_MIN}，已收盘的日线和周线均偏弱，按可交易的持仓件数计算计划。')
-        else:
+        elif board == 'all':
             options = {'all': '全部分类', 'patterns': '盘面异动', **SIGNALS}
             selected = st.selectbox('查看结果', list(options), format_func=options.get, key='market_filter')
             include_old = st.checkbox('也看过期结果')
         st.caption('方向榜仅纳入报价在 30 分钟内且可形成计划的饰品。每榜最多读取 100 款，更多匹配可用完整名称搜索。')
 
-    if board in candidates:
+    if board == 'watch':
+        rows = standings(run['id'], board, term=term) if term.strip() else candidates[board]
+    elif board in candidates:
         rows = _active_candidates(run['id'], board, now, term)[0] if term.strip() else candidates[board]
         if board == 'buy' and min_buy > BUY_SCORE_MIN:
             rows = [row for row in rows if row['buy'] >= min_buy]

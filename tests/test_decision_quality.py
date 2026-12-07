@@ -63,7 +63,7 @@ class DecisionQualityTests(unittest.TestCase):
         now = 1_800_000_000
         book = quotes([{'platform': 'YOUPIN', 'updateTime': now, 'sellPrice': 100, 'sellCount': 10,
                         'biddingPrice': 98, 'biddingCount': 12}], now=now)
-        previous = pd.DataFrame([{'t': now - 3600, 'price': 100, 'supply': 0, 'demand': 0}])
+        previous = pd.DataFrame([{'t': now - 3600, 'price': 100, 'supply': 0, 'near_demand': 0}])
         checked = assess(book, 'YOUPIN', previous, .025)
         rules = {entry['name']: entry for entry in checked['rules']}
         self.assertEqual((rules['在售量变化']['side'], rules['求购量变化']['side']), ('missing', 'missing'))
@@ -71,7 +71,7 @@ class DecisionQualityTests(unittest.TestCase):
         self.assertEqual(checked['flow']['1']['demand'], 12)
         self.assertNotIn('demand_pct', checked['flow']['1'])
 
-        older = pd.DataFrame([{'t': now - 86400, 'price': 100, 'supply': 20, 'demand': 6}])
+        older = pd.DataFrame([{'t': now - 86400, 'price': 100, 'supply': 30, 'near_demand': 6}])
         checked = assess(book, 'YOUPIN', pd.concat([older, previous]), .025)
         rules = {entry['name']: entry for entry in checked['rules']}
         self.assertEqual((rules['在售量变化']['side'], rules['求购量变化']['side']), ('buy', 'buy'))

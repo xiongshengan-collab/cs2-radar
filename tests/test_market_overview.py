@@ -73,11 +73,24 @@ class MarketOverviewTests(unittest.TestCase):
                     (item, 'YOUPIN', now, 100, 20, 18), (item, 'BUFF', now - 3700, 20, 30, 10),
                     (different_wear, 'YOUPIN', now - 3700, 40, 40, 30),
                 ))
+                connection.execute('INSERT INTO snapshot_near_orders VALUES (?,?,?,?)', (item, 'YOUPIN', now, 18))
             stats, _ = market_sample('YOUPIN', 1, now)
             self.assertEqual((stats['total'], stats['n']), (1, 0))
             with closing(_connect()) as connection, connection:
                 connection.execute('INSERT INTO snapshots VALUES (?,?,?,?,?,?)', (item, 'YOUPIN', now - 3600, 99, 30, 12))
             _, sectors = market_sample('YOUPIN', 1, now)
+            self.assertEqual(sectors['步枪']['moves'][0]['kind'], '')
+            with closing(_connect()) as connection, connection:
+                connection.execute('INSERT INTO snapshot_near_orders VALUES (?,?,?,?)', (item, 'YOUPIN', now - 3600, 12))
+            _, sectors = market_sample('YOUPIN', 1, now)
             matches = sectors['步枪']['moves']
             self.assertEqual(len(matches), 1)
             self.assertEqual(matches[0]['kind'], '承接迹象')
+
+    def test_daily_recovery_with_weak_week_is_observation(self):
+        now = int(time.time())
+        index = {'timestamp': now, 'change_pct': 1.4}
+        day = {'enough': True, 'median': 1., 'up': .70, 'down': .15}
+        trends = {'day': {'side': 'buy'}, 'week': {'side': 'sell'}}
+        self.assertEqual(entry_view(index, trends, day, now)[0], '回暖观察')
+        self.assertEqual(entry_view(index, trends, day | {'up': .4}, now)[0], '先观察')

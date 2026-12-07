@@ -20,7 +20,7 @@ from market_signals import (
     ACTION_QUOTE_AGE, BUY_SCORE_MIN, TIMEFRAMES, assess, confirm, market_patterns, reclassify_risk, trend,
 )
 from names_zh import WEARS, is_stattrak, non_stattrak_sql
-from radar_core import QUOTE_MAX_AGE, candles, db, history, quotes, save
+from radar_core import QUOTE_MAX_AGE, candles, db, history, quotes, save, snapshot_rows, write_snapshots
 from steam_mcp import MCPError, call, call_klines
 from steam_open import BATCH_INTERVAL, BATCH_SIZE, CATALOG_INTERVAL, SteamOpenError, batch_prices, catalog, client
 from steam_watch import next_position, sync_steam
@@ -80,6 +80,13 @@ CREATE TABLE IF NOT EXISTS market_position_reviews (
     item TEXT NOT NULL, platform TEXT NOT NULL, fee REAL NOT NULL, observed_at REAL NOT NULL,
     detail TEXT NOT NULL, PRIMARY KEY(item,platform)
 );
+CREATE TABLE IF NOT EXISTS market_supply_events (
+    platform TEXT NOT NULL, item TEXT NOT NULL, label TEXT NOT NULL, quote_at INTEGER NOT NULL,
+    hours INTEGER NOT NULL, baseline_at INTEGER NOT NULL, old_supply INTEGER NOT NULL, supply INTEGER NOT NULL,
+    supply_pct REAL NOT NULL, price_pct REAL, demand_delta INTEGER, kind TEXT NOT NULL,
+    PRIMARY KEY(platform,item,hours,quote_at)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS market_supply_recent ON market_supply_events(platform,hours,quote_at DESC);
 """
 
 
@@ -152,6 +159,8 @@ def standings(run_id, signal, include_old=False, term='', min_buy=BUY_SCORE_MIN)
     params = [run_id, time.time() - POPULATION_TTL, POPULATION_MIN, POPULATION_MAX]
     if signal == 'patterns':
         filters.append('l.patterns>0')
+    elif signal == 'watch':
+        filters.extend(("m.signal IN ('wait','review')", "json_extract(m.detail, '$.buy_setup')=1"))
     elif signal != 'all':
         filters.append('m.signal=?')
         params.append(signal)
@@ -160,13 +169,14 @@ def standings(run_id, signal, include_old=False, term='', min_buy=BUY_SCORE_MIN)
         params.append(max(min_buy, BUY_SCORE_MIN))
     if not include_old and signal != 'unpriced':
         filters.append('m.quote_at>=?')
-        max_age = ACTION_QUOTE_AGE if signal in ('buy', 'sell') else QUOTE_MAX_AGE
+        max_age = ACTION_QUOTE_AGE if signal in ('buy', 'sell', 'watch') else QUOTE_MAX_AGE
         params.append(time.time() - max_age)
     if term.strip():
         filters.append('(instr(lower(m.item), lower(?))>0 OR instr(m.label, ?)>0)')
         params.extend([term.strip(), term.strip()])
     order = {
         'buy': 'buy DESC', 'sell': 'sell DESC', 'risk': 'risks DESC',
+        'watch': "m.signal='wait' DESC, json_extract(m.detail, '$.metrics.modeled_edge') DESC",
     }.get(signal, 'risks DESC, MAX(COALESCE(buy,0), COALESCE(sell,0)) DESC')
     with closing(_connect()) as connection:
         rows = connection.execute(
@@ -181,6 +191,29 @@ def standings(run_id, signal, include_old=False, term='', min_buy=BUY_SCORE_MIN)
         item=row['item'], label=row['label'], round_id=row['run_id'], fee=row['fee'],
         population=row['copies'], population_at=row['fetched_at'], holders=row['holders'], **json.loads(row['detail']),
     ) for row in rows]
+
+
+def supply_observations(platform, hours, since, *, term='', item=None):
+    filters = ['platform=?', 'hours=?', 'quote_at>=?', non_stattrak_sql('item')]
+    params = [platform, hours, since]
+    if item is not None:
+        filters.append('item=?')
+        params.append(item)
+    if term.strip():
+        filters.append('(instr(lower(item), lower(?))>0 OR instr(label, ?)>0)')
+        params.extend([term.strip(), term.strip()])
+    with closing(_connect()) as connection:
+        order = 'quote_at DESC' if item is not None else (
+            "(kind IN ('support','pressure')) DESC, (kind='unverified'), quote_at DESC, ABS(supply_pct) DESC"
+        )
+        latest = '' if item is not None else 'WHERE position=1'
+        return [dict(row) for row in connection.execute(
+            f"""WITH events AS (
+                    SELECT *, ROW_NUMBER() OVER (PARTITION BY item ORDER BY quote_at DESC) AS position
+                    FROM market_supply_events WHERE {' AND '.join(filters)}
+                )
+                SELECT * FROM events {latest} ORDER BY {order}, item LIMIT 100""", params,
+        )]
 
 
 def _observation_time(result, checked_at):
@@ -431,8 +464,13 @@ def _reserve_batch(run_id, owner):
             f"""SELECT q.item FROM market_wear_queue q JOIN market_population p ON p.item=q.item
                WHERE q.run_id=? AND q.done=0 AND p.fetched_at>=? AND p.copies BETWEEN ? AND ?
                AND {non_stattrak_sql('q.item')}
-               ORDER BY q.family LIMIT ?""",
-            (run_id, now - POPULATION_TTL, POPULATION_MIN, POPULATION_MAX, BATCH_SIZE),
+               ORDER BY EXISTS (
+                   SELECT 1 FROM market_supply_events e
+                   WHERE e.platform=? AND e.item=q.item AND e.quote_at>=?
+                   AND e.kind IN ('support','pressure')
+               ) DESC, q.family LIMIT ?""",
+            (run_id, now - POPULATION_TTL, POPULATION_MIN, POPULATION_MAX,
+             run['platform'], now - 24 * 3600, BATCH_SIZE),
         ).fetchall()
         if not rows or (len(rows) < min(20, BATCH_SIZE) and _uncached_item(connection, run_id, now)):
             return run, [], 0
@@ -525,8 +563,9 @@ def _evaluate_batch(run, names, records, now):
     platform, fee = run['platform'], run['fee']
     with closing(_connect()) as connection:
         previous = pd.read_sql_query(
-            f'SELECT item,t,price,supply,demand FROM snapshots '
-            f'WHERE platform=? AND t>=? AND item IN ({placeholders}) ORDER BY t',
+            f'''SELECT s.item,s.t,s.price,s.supply,n.demand AS near_demand FROM snapshots s
+                LEFT JOIN snapshot_near_orders n USING (item, platform, t)
+                WHERE s.platform=? AND s.t>=? AND s.item IN ({placeholders}) ORDER BY s.t''',
             connection, params=(platform, now - 28 * 3600, *names),
         )
     histories = dict(tuple(previous.groupby('item')))
@@ -536,11 +575,7 @@ def _evaluate_batch(run, names, records, now):
         frame = quotes(records.get(name, []), now=now)
         result = assess(frame, platform, histories.get(name, empty), fee)
         results.append((name, result))
-        for row in frame.loc[frame.valid & (frame.platform == platform)].itertuples():
-            snapshots.append((
-                name, platform, int(row.updateTime), float(row.sellPrice), int(row.sellCount),
-                int(row.biddingCount) if row.bid_valid else None,
-            ))
+        snapshots.extend(snapshot_rows(name, frame.loc[frame.platform == platform]))
     return results, snapshots
 
 
@@ -562,6 +597,15 @@ def _commit_batch(run_id, owner, results, snapshots):
             if row is None:
                 raise ValueError('扫描批次位置已变化。')
             choices, step = json.loads(row['choices']), row['step']
+            _, label, wear = choices[step]
+            events = result.get('supply_events', [])
+            if events:
+                connection.executemany(
+                    """INSERT OR IGNORE INTO market_supply_events VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    ((platform, name, label, result['metrics']['source_time'], event['hours'], event['baseline_at'],
+                      event['old_supply'], event['supply'], event['supply_pct'], event['price_pct'],
+                      event['demand_delta'], event['kind']) for event in events),
+                )
             if result['signal'] == 'unpriced' and step + 1 < len(choices):
                 connection.execute(
                     'DELETE FROM market_latest WHERE platform=? AND family=? AND item=?',
@@ -572,7 +616,6 @@ def _commit_batch(run_id, owner, results, snapshots):
                     (choices[step + 1][0], step + 1, run_id, row['family']),
                 )
                 continue
-            _, label, wear = choices[step]
             result.update(wear=wear, first_wear=choices[0][2], wear_attempts=step + 1)
             if result['signal'] == 'unpriced':
                 result['reason'] = '本轮符合存世量条件的外观未取得所选平台的有效在售报价。'
@@ -591,10 +634,7 @@ def _commit_batch(run_id, owner, results, snapshots):
             )
             done += 1
             valid += result['quote_at'] is not None
-        connection.executemany(
-            'INSERT OR IGNORE INTO snapshots(item,platform,t,price,supply,demand) VALUES (?,?,?,?,?,?)',
-            snapshots,
-        )
+        write_snapshots(connection, snapshots)
         connection.execute(
             """UPDATE market_runs SET processed=processed+?, valid=valid+?, lease_until=?,
                       note=CASE WHEN note LIKE '%将自动重试这批报价。' THEN '' ELSE note END WHERE id=?""",
@@ -652,7 +692,11 @@ def _pending_reviews(run_id, limit):
             f"""SELECT m.item,m.detail FROM market_wear_queue q
                JOIN market_items m ON m.run_id=q.run_id AND m.item=q.item
                WHERE q.run_id=? AND q.review=1 AND {non_stattrak_sql('q.item')}
-               ORDER BY m.signal='review' DESC, m.quote_at, m.item LIMIT ?""", (run_id, limit),
+               ORDER BY m.quote_at>=? DESC,
+                        EXISTS (SELECT 1 FROM json_each(m.detail, '$.supply_events') j
+                                WHERE json_extract(j.value, '$.kind') IN ('support','pressure')) DESC,
+                        m.signal='review' DESC, COALESCE(json_array_length(m.detail, '$.supply_events'), 0) DESC,
+                        m.quote_at, m.item LIMIT ?""", (run_id, time.time() - ACTION_QUOTE_AGE, limit),
         ).fetchall()
 
 

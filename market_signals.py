@@ -6,7 +6,7 @@ from radar_core import flow_changes
 
 REFERENCE_PLATFORMS = ('BUFF', 'YOUPIN', 'C5')
 SIGNALS = {
-    'buy': '买入观察', 'sell': '出手观察', 'risk': '异常复核',
+    'buy': '确认买入', 'sell': '出手观察', 'risk': '异常复核',
     'liquidity': '流动性不足', 'incomplete': '求购数据不足',
     'wait': '继续观察', 'review': '待日周线复核', 'unpriced': '报价不足',
 }
@@ -19,9 +19,15 @@ MIN_STOCK = 5
 MAX_REFERENCE_DRIFT = 12
 ACTION_QUOTE_AGE = 1800
 BUY_SCORE_MIN = 60
+BUY_MAX_ADJUSTMENT = 6
 ACTION_SCORE_MIN = 50
 ACTION_COVERAGE_MIN = 70
 ACTION_MARGIN_MIN = 10
+SUPPLY_WINDOWS = {1: (10, 20), 24: (15, 25)}
+SUPPLY_STATES = {
+    'support': '承接迹象', 'pressure': '供给压力', 'unverified': '待核对报价',
+    'drop': '在售减少', 'rise': '在售增加',
+}
 
 
 def _points(weight, strength, threshold, full, floor=.5):
@@ -44,6 +50,34 @@ def _reference(frame, current):
     return median(peers.sellPrice), list(zip(peers.platform, peers.sellPrice))
 
 
+def _supply_events(changes, supply, demand, flags):
+    events = []
+    for hours, (min_count, min_pct) in SUPPLY_WINDOWS.items():
+        change = changes.get(hours, {})
+        pct = change.get('supply_pct')
+        if pct is None or abs(pct) < min_pct or abs(change['supply']) < min_count:
+            continue
+        old = int(change['baseline_supply'])
+        if old < MIN_STOCK:
+            continue
+        price, order_pct, order_delta = change['price_pct'], change['demand_pct'], change['demand']
+        order_usable = (demand is not None and order_pct is not None and price is not None
+                        and min(demand, demand - order_delta) >= MIN_STOCK)
+        kind = 'drop' if supply < old else 'rise'
+        if flags:
+            kind = 'unverified'
+        elif order_usable and kind == 'drop' and -1.5 <= price <= 3 and order_pct >= 20 and order_delta >= MIN_STOCK:
+            kind = 'support'
+        elif order_usable and kind == 'rise' and -3 <= price <= 1.5 and order_pct <= -20 and order_delta <= -MIN_STOCK:
+            kind = 'pressure'
+        events.append({
+            'hours': hours, 'baseline_at': change['baseline_at'], 'old_supply': old, 'supply': supply,
+            'supply_pct': float(pct), 'price_pct': float(price) if price is not None else None,
+            'demand_delta': int(order_delta) if order_delta is not None else None, 'kind': kind,
+        })
+    return events
+
+
 def assess(frame, platform, history_frame, fee):
     flags, liquidity, notes, rules = [], [], [], []
 
@@ -63,21 +97,23 @@ def assess(frame, platform, history_frame, fee):
         'source_time': int(current.updateTime) if current is not None and pd.notna(current.updateTime) else None,
     }
     if current is None or not current.valid or current.sellCount == 0:
+        supply_events = []
         if current is None:
             reason = '所选平台没有返回报价。'
         elif not current.valid:
             reason = f'所选平台报价无效。{current.status}。'
         else:
             reason = '所选平台返回的在售量为 0。'
+            supply_events = _supply_events(flow_changes(history_frame, current), 0, None, [reason])
         return {
             'signal': 'unpriced', 'buy': None, 'sell': None, 'coverage': 0, 'quote_at': None,
-            'reason': reason, 'flags': [], 'rules': [], 'metrics': raw,
+            'reason': reason, 'flags': [], 'rules': [], 'metrics': raw, 'supply_events': supply_events,
         }
 
     ask = float(current.sellPrice)
     supply = int(current.sellCount)
-    demand = int(current.biddingCount) if current.bid_valid else None
-    bid = float(current.biddingPrice) if demand else None
+    demand = int(current.effective_demand) if pd.notna(current.effective_demand) else None
+    bid = float(current.biddingPrice) if current.bid_valid and current.biddingCount else None
     spread = float(current.spread) if bid is not None else None
     net_bid = bid * (1 - fee) if bid is not None else None
     net_gap = (1 - net_bid / ask) * 100 if net_bid is not None else None
@@ -94,8 +130,10 @@ def assess(frame, platform, history_frame, fee):
             liquidity.append(f'接口求购价 {reported_bid:,.2f} 低于在售价一半，退出成本较高。')
         else:
             notes.append('求购价格与数量缺少可相互验证的记录。')
+    elif demand is None:
+        notes.append('求购价离最低在售价超过 5%，这批求购量不计入近价盘口。')
     elif demand < MIN_STOCK:
-        liquidity.append(f'仅 {demand} 件有效求购，退出依赖少量挂单。')
+        liquidity.append(f'仅 {demand} 件近价求购，退出依赖少量挂单。')
     if spread is not None and (spread >= 12 or net_gap >= 15):
         liquidity.append(f'买卖价差 {spread:.1f}%，按设置费率估算，买入后按求购价卖出的差额为 {net_gap:.1f}%。')
 
@@ -127,19 +165,26 @@ def assess(frame, platform, history_frame, fee):
     else:
         unavailable('同款参考价', '需要 BUFF、悠悠有品、C5 中另外两家的同款有效报价，更新时间差不超过 30 分钟。')
 
+    changes = flow_changes(history_frame, current)
+    weak_price = (
+        enough_ref and ask >= ref * 1.05
+        or any(changes.get(h, {}).get('price_pct') is not None and changes[h]['price_pct'] <= -threshold
+               for h, threshold in ((1, 2), (24, 4)))
+    )
     if ratio is None:
-        unavailable('求购与在售', '所选平台缺少可用求购数据。')
+        unavailable('求购与在售', '所选平台缺少距最低在售价 5% 以内的可用求购数据。')
     else:
         side = 'buy' if ratio >= 1.2 and demand >= MIN_STOCK else 'neutral'
-        if ratio <= 0.25 and supply >= MIN_STOCK:
+        if ratio <= 0.25 and supply >= MIN_STOCK and weak_price:
             side = 'sell'
         evidence = f'求购 {demand} 件，在售 {supply} 件，求购量为在售量的 {ratio:.2f} 倍。'
+        if ratio <= .25 and not weak_price:
+            evidence += '求购相对少，价格暂未显示走弱或较同款偏贵，本项计中性。'
         if side == 'buy':
             check('求购与在售', side, evidence, ratio, 1.2, 3)
         else:
             check('求购与在售', side, evidence, .25 - ratio, 0, .20)
 
-    changes = flow_changes(history_frame, current)
     for hour, threshold, extreme in ((24, 4, 20), (1, 2, 8)):
         change = changes.get(hour, {})
         pct = change.get('price_pct')
@@ -155,12 +200,25 @@ def assess(frame, platform, history_frame, fee):
             check(rule, side, f'同平台在售价约 {change["elapsed_hours"]:.1f} 小时内变化 {pct:+.1f}%。',
                   abs(pct), threshold, extreme)
 
+    supply_events = _supply_events(changes, supply, demand, flags)
     for field, label in (('supply', '在售量'), ('demand', '求购量')):
         rule = label + '变化'
         pct_field = f'{field}_pct'
         change = next((changes[h] for h in (1, 24) if changes.get(h, {}).get(pct_field) is not None), None)
         if change is None:
             unavailable(rule, '需要同平台的有效历史挂单量，且历史基数大于 0，才能计算变化幅度。')
+            continue
+        if field == 'supply':
+            verified = [event for event in supply_events if event['kind'] in ('support', 'pressure')]
+            kinds = {event['kind'] for event in supply_events}
+            if verified and not {'support', 'pressure'} <= kinds:
+                event = verified[0]
+                side = 'buy' if event['kind'] == 'support' else 'sell'
+                check(rule, side, f'{event["hours"]} 小时窗口在售 {event["old_supply"]} → {supply} 件'
+                      f'（{event["supply_pct"]:+.1f}%），价格和求购变化支持{SUPPLY_STATES[event["kind"]]}。',
+                      abs(event['supply_pct']), SUPPLY_WINDOWS[event['hours']][1], 60)
+            else:
+                check(rule, 'neutral', '已比较同平台在售量，价格和求购尚未共同支持一个方向。')
             continue
         amount, pct = change[field], change[pct_field]
         side = 'neutral'
@@ -178,7 +236,8 @@ def assess(frame, platform, history_frame, fee):
         if rule['name'] in ('同款参考价', '24 小时价格', '1 小时价格')
     )
     directional = coverage >= 30 and max(buy, sell) >= 18 and abs(buy - sell) >= 8 and price_basis
-    buy_price_ok = buy_ceiling is not None and ask <= buy_ceiling and net_gap is not None and net_gap <= 10
+    buy_setup = (not flags and not liquidity and demand is not None and bid is not None and buy_ceiling is not None
+                 and ask <= buy_ceiling and net_gap is not None and net_gap <= 10)
     candidate = None
     if flags:
         signal = 'risk'
@@ -186,12 +245,12 @@ def assess(frame, platform, history_frame, fee):
     elif liquidity:
         signal = 'liquidity'
         reason = liquidity[0]
-    elif bid is None:
+    elif bid is None or demand is None:
         signal = 'incomplete'
-        reason = '缺少可用于估算卖出的有效求购价或数量。'
-    elif directional and bid is not None and (leading == 'sell' or buy_price_ok):
-        signal, candidate = 'review', leading
-        evidence = [rule['evidence'] for rule in rules if rule['side'] == leading]
+        reason = '缺少可用的近价求购。需要有效求购价及数量，且求购价距最低在售价不超过 5%。'
+    elif buy_setup or (directional and leading == 'sell'):
+        signal, candidate = 'review', 'sell' if directional and leading == 'sell' else 'buy'
+        evidence = [rule['evidence'] for rule in rules if rule['side'] == candidate]
         reason = '等待日线和周线复核。' + ' '.join(evidence[:2])
     else:
         signal = 'wait'
@@ -210,17 +269,20 @@ def assess(frame, platform, history_frame, fee):
         for hours, change in changes.items()
     }
     meaningful_flow = any(
-        abs(change.get('supply_pct', 0)) >= 20 or abs(change.get('demand_pct', 0)) >= 20
+        abs(change.get('demand_pct', 0)) >= 20 and abs(change.get('demand', 0)) >= MIN_STOCK
         for change in flow.values()
     )
-    needs_review = bool(candidate is not None or (supply >= MIN_STOCK and demand is not None and (
-        meaningful_flow or (max(buy, sell) >= 12 and not flags and not liquidity)
-    )))
+    review_supply = any(event['kind'] != 'unverified' for event in supply_events)
+    needs_review = bool(candidate is not None or review_supply or (
+        supply >= MIN_STOCK and demand is not None and not flags and not liquidity
+        and (meaningful_flow or max(buy, sell) >= 12)
+    ))
     return {
         'signal': signal, 'buy': buy if coverage else None, 'sell': sell if coverage else None,
         'coverage': coverage, 'quote_at': int(current.updateTime),
         'reason': reason, 'flags': flags, 'notes': liquidity + notes, 'rules': rules, 'candidate': candidate,
-        'flow': flow, 'needs_review': needs_review,
+        'flow': flow, 'needs_review': needs_review, 'buy_setup': bool(buy_setup),
+        'supply_events': supply_events,
         'metrics': {
             **raw,
             'ask': ask, 'supply': supply, 'bid': bid, 'demand': demand, 'spread': spread,
@@ -238,11 +300,13 @@ def _totals(rules):
     return coverage, buy, sell
 
 
-def meets_action_score(side, coverage, buy, sell):
+def meets_action_score(side, coverage, buy, sell, buy_raw=None):
     points, opposing = (buy, sell) if side == 'buy' else (sell, buy)
+    raw = buy if buy_raw is None else buy_raw
+    margin = (raw - sell) * (1 if side == 'buy' else -1) if raw is not None and sell is not None else None
     minimum = BUY_SCORE_MIN if side == 'buy' else ACTION_SCORE_MIN
     return (points is not None and opposing is not None and coverage >= ACTION_COVERAGE_MIN
-            and points >= minimum and points - opposing >= ACTION_MARGIN_MIN)
+            and points >= minimum and margin is not None and margin >= ACTION_MARGIN_MIN)
 
 
 def closed_klines(frame, period, now):
@@ -286,6 +350,18 @@ def trend(frame, period, now):
     evidence = f'{label}{direction}。收盘 {last.c:,.2f}，MA5 {last.ma5:,.2f}，MA20 {last.ma20:,.2f}。'
     distance = (last.c / last.ma20 - 1) * 100
     result = {'side': side, 'evidence': evidence, 'chart': chart, 'strength': abs(distance)}
+    previous_bars = recent.iloc[-11:-1]
+    support, resistance = float(previous_bars.l.min()), float(previous_bars.h.max())
+    distance_5 = (last.c / recent.iloc[-6].c - 1) * 100
+    shape = '收盘跌破支撑' if last.c < support else '收盘突破压力' if last.c > resistance else '收盘仍在区间'
+    if last.l < support <= last.c:
+        shape += '，盘中跌破后收回'
+    if last.h > resistance >= last.c:
+        shape += '，冲高后回到压力下方'
+    result['structure'] = (
+        f'近 5 根已收盘 K 线涨跌 {distance_5:+.1f}%。此前 10 根的支撑 {support:,.2f}，'
+        f'压力 {resistance:,.2f}，{shape}。'
+    )
     if period == 'week' and len(closed) >= 26 and closed.bucket.tail(26).diff().iloc[1:].eq(duration).all():
         window = closed.tail(26)
         low, high = float(window.l.min()), float(window.h.max())
@@ -374,10 +450,14 @@ def confirm(result, technical):
         rule.update(side=side, evidence=observed['evidence'], points=points)
     coverage, buy, sell = _totals(result['rules'])
     long, patterns = market_patterns(result, technical)
-    result.update(coverage=coverage, buy=buy, sell=sell, technical=technical, long=long, patterns=patterns)
+    result.update(coverage=coverage, buy=buy, buy_raw=buy, sell=sell, technical=technical, long=long, patterns=patterns)
     candidate = result['candidate']
     if candidate is None:
         return result
+    score = buy
+    if (candidate == 'buy' and BUY_SCORE_MIN - BUY_MAX_ADJUSTMENT <= buy < BUY_SCORE_MIN
+            and coverage >= ACTION_COVERAGE_MIN and all(technical[period]['side'] == 'buy' for period in TIMEFRAMES)):
+        score = min(BUY_SCORE_MIN, round(min(buy + BUY_MAX_ADJUSTMENT, buy * 100 / coverage), 1))
     if not all(technical[period]['side'] == candidate for period in TIMEFRAMES):
         result.update(signal='wait', reason='日线和周线未同时确认初筛方向。请查看各周期依据。')
     elif long is None:
@@ -388,7 +468,7 @@ def confirm(result, technical):
         result.update(signal='wait', reason='长线结构偏弱或出现高位突破回落，等待风险解除。')
     elif candidate == 'sell' and any(p['kind'] in ('accumulation', 'shakeout') for p in patterns):
         result.update(signal='wait', reason='下跌方向遇到低位承接或下探收回的反向证据，先观察支撑。')
-    elif not meets_action_score(candidate, coverage, buy, sell):
+    elif not meets_action_score(candidate, coverage, score, sell, buy):
         minimum = BUY_SCORE_MIN if candidate == 'buy' else ACTION_SCORE_MIN
         result.update(signal='wait', reason=f'方向已确认。当前得分、覆盖或领先分差未同时达到 '
                       f'{minimum}、{ACTION_COVERAGE_MIN}、{ACTION_MARGIN_MIN} 分。')
@@ -400,7 +480,7 @@ def confirm(result, technical):
             condition = f'日线和周线均偏强，观察买入价上限为 {order_side["buy_ceiling"]:,.2f}。'
         else:
             condition = f'日线和周线均偏弱。若已持有，按当前求购价估算每件净收入 {order_side["net_bid"]:,.2f}。'
-        result.update(signal=candidate, reason=f'{condition} {evidence}')
+        result.update(signal=candidate, buy=score, reason=f'{condition} {evidence}')
     return result
 
 

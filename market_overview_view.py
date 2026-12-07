@@ -100,7 +100,7 @@ def _show_sectors(sectors, sample, platform, hours):
         shown = sorted(matched, key=lambda row: (bool(row['kind']), abs(row['price_pct'])), reverse=True)[:12]
         st.dataframe([{
             '饰品': row['label'], '在售价变化': _number(row['price_pct']), '在售变化': f'{row["supply_delta"]:+d}',
-            '求购变化': '—' if row['demand_delta'] is None else f'{row["demand_delta"]:+d}',
+            '近价求购变化': '—' if row['demand_delta'] is None else f'{row["demand_delta"]:+d}',
             '观察': row['kind'] or '报价变化',
         } for row in shown], hide_index=True)
         by_item = {row['item']: row['label'] for row in shown}
@@ -154,5 +154,5 @@ def show_market_overview(key, platforms):
     _show_sectors(day_sectors if hours == 24 else hour_sectors, daily if hours == 24 else hourly, platform, hours)
     with st.expander('板块口径'):
         st.write('按当前有效的非暗金最佳外观汇总刀具、手套和枪械。板块及相对强弱均按所选平台报价样本计算。')
-        st.write('板块须至少有 8 款可比饰品，覆盖同板块当前有效报价的 20%。承接要求价格平稳、在售减少且求购增加。')
+        st.write('板块须至少有 8 款可比饰品，覆盖同板块当前有效报价的 20%。承接要求价格平稳、在售减少且近价求购增加。')
         st.write('承接或抛压集中还要求至少 6 款有可比盘口，其中至少 3 款且占四分之一出现同向迹象。')

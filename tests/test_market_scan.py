@@ -11,7 +11,7 @@ import pandas as pd
 
 import market_scan as scan
 from market_signals import BUY_SCORE_MIN, WEIGHTS, assess, confirm, market_patterns, reclassify_risk, trend
-from radar_core import candles, quotes
+from radar_core import candles, quotes, save
 
 NOW = pd.Timestamp('2026-12-07 16:00:00', tz='Asia/Shanghai').timestamp()
 
@@ -75,6 +75,31 @@ class MarketSignalTests(unittest.TestCase):
         opposing = trend(technical_points(7, False, end), 'week', NOW)
         self.assertEqual(confirm(reviewed, {'day': daily, 'week': opposing})['signal'], 'wait')
 
+    def test_discount_reaches_review_below_old_threshold_and_can_cross_only_trial_score(self):
+        reviewed = assess(quotes(book(ask=94, demand=26, bid=92), now=NOW), 'YOUPIN', pd.DataFrame(), .025)
+        self.assertLess(reviewed['buy'], 18)
+        self.assertTrue(reviewed['buy_setup'])
+        self.assertTrue(reviewed['needs_review'])
+        self.assertEqual(reviewed['signal'], 'review')
+        end = pd.Timestamp('2026-12-06', tz='Asia/Shanghai')
+        daily = trend(technical_points(1, True, end), 'day', NOW) | {'strength': 12}
+        weekly = trend(technical_points(7, True, end), 'week', NOW) | {'strength': 12}
+        self.assertIn('近 5 根', daily['structure'])
+        self.assertEqual(confirm(reviewed, {'day': daily, 'week': weekly | {'side': 'neutral'}})['signal'], 'wait')
+        self.assertEqual(confirm(reviewed, {'day': daily, 'week': weekly})['signal'], 'buy')
+        self.assertLess(reviewed['buy_raw'], BUY_SCORE_MIN)
+        self.assertEqual(reviewed['buy'], BUY_SCORE_MIN)
+
+    def test_far_bid_cannot_use_reported_demand_or_create_a_buy_watch(self):
+        distant = assess(quotes(book(ask=94, demand=60, bid=88), now=NOW), 'YOUPIN', pd.DataFrame(), .025)
+        self.assertEqual(distant['metrics']['raw_demand'], 60)
+        self.assertIsNone(distant['metrics']['demand'])
+        self.assertFalse(distant['buy_setup'])
+        self.assertEqual(distant['signal'], 'incomplete')
+        near = quotes([quote('YOUPIN', 100, 30, 6, 95)], now=NOW).iloc[0]
+        self.assertEqual(near.effective_demand, 6)
+        self.assertEqual(near.demand_ratio, .2)
+
     def test_sell_still_needs_both_periods_and_insufficient_data_can_block_it(self):
         reviewed = assess(quotes(book(ask=110, demand=5, bid=108), now=NOW), 'YOUPIN', pd.DataFrame(), .025)
         self.assertEqual(reviewed['candidate'], 'sell')
@@ -129,6 +154,36 @@ class MarketSignalTests(unittest.TestCase):
 
 
 class MarketQueueTests(unittest.TestCase):
+    def test_supply_events_persist_by_window_and_prioritize_verified_review(self):
+        now = int(time.time())
+        watch, shifting = (f'AK-47 | {name} (Factory New)' for name in ('A', 'B'))
+        items = {watch: '折价测试', shifting: '异动测试'}
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {
+            'RADAR_DB': str(Path(tmp) / 'scan.sqlite3'),
+        }), patch.object(scan, 'catalog', return_value=items):
+            run_id, owner = scan._claim_run('YOUPIN', .025)
+            scan._queue(None, run_id, owner)
+            scan.cache_population({item: 25_000 for item in items})
+            for hours, supply in ((1, 40), (24, 45)):
+                then = now - 3600 * hours
+                prior = quote('YOUPIN', 99, supply, 8, 97) | {'updateTime': then}
+                save(shifting, quotes([prior], now=then))
+            run, names, _ = scan._reserve_batch(run_id, owner)
+            records = {
+                watch: [row | {'updateTime': now} for row in book(ask=94, demand=6, bid=92)],
+                shifting: [quote('YOUPIN', 100, 20, 15, 99) | {'updateTime': now}],
+            }
+            results, snapshots = scan._evaluate_batch(run, names, records, now)
+            scan._commit_batch(run_id, owner, results, snapshots)
+            self.assertEqual([row['item'] for row in scan.standings(run_id, 'watch')], [watch])
+            self.assertEqual([row['item'] for row in scan._pending_reviews(run_id, 2)], [shifting, watch])
+            for hours, old in ((1, 40), (24, 45)):
+                rows = scan.supply_observations('YOUPIN', hours, now - 1)
+                self.assertEqual(len(rows), 1)
+                self.assertEqual((rows[0]['kind'], rows[0]['old_supply'], rows[0]['supply'], rows[0]['demand_delta']),
+                                 ('support', old, 20, 7))
+            self.assertEqual(scan.supply_observations('BUFF', 1, now - 1), [])
+
     def test_best_wear_resumes_mid_fallback_and_keeps_rate_limit(self):
         first = 'AK-47 | A (Factory New)'
         lower = 'AK-47 | A (Minimal Wear)'

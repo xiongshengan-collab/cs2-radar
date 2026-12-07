@@ -2,6 +2,7 @@ from decimal import Decimal, ROUND_DOWN, ROUND_UP
 
 from market_population import POPULATION_MAX, POPULATION_MIN, POPULATION_TTL
 from market_signals import ACTION_QUOTE_AGE, MIN_STOCK, TIMEFRAMES, meets_action_score
+from radar_core import MAX_EFFECTIVE_SPREAD
 
 BUY_STRONG = 75
 SELL_STRONG = 70
@@ -32,7 +33,7 @@ def trade_plan(row, now, *, budget=None, holding=0, sellable=0, average_cost=Non
     quote_at = row.get('quote_at')
     if quote_at is None or not -300 <= now - quote_at <= ACTION_QUOTE_AGE:
         return _blocked('先刷新同一平台的报价。买卖计划采用最近 30 分钟的数据。')
-    if not meets_action_score(side, row['coverage'], row['buy'], row['sell']):
+    if not meets_action_score(side, row['coverage'], row['buy'], row['sell'], row.get('buy_raw')):
         return _blocked('方向得分、覆盖或领先分差未满足当前门槛。')
 
     technical, long = row.get('technical') or {}, row.get('long')
@@ -51,10 +52,12 @@ def trade_plan(row, now, *, budget=None, holding=0, sellable=0, average_cost=Non
     metric = row['metrics']
     bid = metric.get('bid')
     if not _positive(bid) or (metric.get('demand') or 0) < MIN_STOCK:
-        return _blocked('缺少足量的有效求购，先在所选平台复核。')
+        return _blocked('缺少足量的近价求购，先在所选平台复核。')
     ask = metric.get('ask')
     if not _positive(ask) or bid > ask:
         return _blocked('买卖两侧报价缺失或倒挂，请核对同一外观的挂单条件。')
+    if _decimal(bid) * 100 < _decimal(ask) * (100 - MAX_EFFECTIVE_SPREAD):
+        return _blocked('求购价距离最低在售价超过 5%，请先核对平台挂单。')
     if side == 'buy':
         population, checked = row.get('population'), row.get('population_at')
         if (checked is None or not 0 <= now - checked <= POPULATION_TTL

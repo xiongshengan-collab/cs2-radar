@@ -36,8 +36,8 @@ def _sample_rows(platform, hours, now):
     offset = hours * 3600
     with closing(_connect()) as connection:
         return connection.execute(
-            f"""SELECT s.item,m.label,s.t,s.price,s.supply,s.demand,
-                       h.t AS base_at,h.price AS base_price,h.supply AS base_supply,h.demand AS base_demand
+            f"""SELECT s.item,m.label,s.t,s.price,s.supply,n.demand,
+                       h.t AS base_at,h.price AS base_price,h.supply AS base_supply,bn.demand AS base_demand
                 FROM market_latest l
                 JOIN market_items m ON m.run_id=l.run_id AND m.item=l.item
                 JOIN market_population p ON p.item=l.item
@@ -45,6 +45,8 @@ def _sample_rows(platform, hours, now):
                 LEFT JOIN snapshots h ON h.item=s.item AND h.platform=s.platform
                   AND h.t=(SELECT MAX(b.t) FROM snapshots b WHERE b.item=s.item AND b.platform=s.platform
                            AND b.t BETWEEN s.t-? AND s.t-? AND b.price>0 AND b.supply>=?)
+                LEFT JOIN snapshot_near_orders n ON n.item=s.item AND n.platform=s.platform AND n.t=s.t
+                LEFT JOIN snapshot_near_orders bn ON bn.item=h.item AND bn.platform=h.platform AND bn.t=h.t
                 WHERE l.platform=? AND s.t BETWEEN ? AND ? AND s.price>0 AND s.supply>=?
                   AND m.signal!='risk' AND {non_stattrak_sql('l.item')}
                   AND p.fetched_at BETWEEN ? AND ? AND p.copies BETWEEN ? AND ?""",
@@ -165,6 +167,10 @@ def entry_view(index, trends, day_sample, now):
     if (daily == weekly == 'buy' and rate is not None and rate >= 0 and day_sample['enough']
             and day_sample['median'] >= MOVE and day_sample['up'] >= .55):
         return '可小额试单', '大盘日线、周线和 24 小时市场样本同向。仅复核通过单品买入条件的候选。'
+    if (daily == 'buy' and weekly in ('neutral', 'sell') and rate is not None and rate > 0
+            and day_sample['enough'] and day_sample['median'] >= MOVE and day_sample['up'] >= .55):
+        weekly_note = '周线仍偏弱' if weekly == 'sell' else '周线尚未转强'
+        return '回暖观察', f'大盘日线转强，同平台 24 小时上涨范围扩大。{weekly_note}，优先复核承接和相对领涨的板块。'
     if 'missing' in (daily, weekly) or not day_sample['enough']:
         return '先观察', '当前缺少可确认的日周趋势或足够的 24 小时样本。盘中板块变化可先列入观察。'
     return '先观察', '日线、周线和同平台 24 小时样本尚未同时转强，等下一次复核。'
