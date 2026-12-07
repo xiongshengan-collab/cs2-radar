@@ -71,7 +71,7 @@ STYLE = """
 @media (max-width: 640px) {
     .stApp [data-testid="stMainBlockContainer"] { padding: 3.15rem .88rem 2rem; }
     .radar-brand img { width:2rem; height:2rem; }
-    .st-key-radar_nav [role="radiogroup"] { width:100%; display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); gap:.08rem; }
+    .st-key-radar_nav [role="radiogroup"] { width:100%; display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:.08rem; }
     .st-key-radar_nav [role="radiogroup"] label { padding:.35rem .04rem; min-width:0; min-height:2.5rem; }
     .st-key-radar_nav [role="radiogroup"] label p { font-size:.82rem; text-align:center; }
     .stApp [role="radiogroup"] { flex-wrap: wrap; }
@@ -110,7 +110,8 @@ def show_brand():
     )
 
 
-ROUTES = {'market': '全盘扫描', 'item': '饰品查询', 'alerts': '买卖提醒', 'inventory': '我的库存', 'public': '公开库存核对'}
+ROUTES = {'market': '全盘扫描', 'overview': '市场局势', 'item': '饰品查询', 'alerts': '买卖提醒',
+          'inventory': '我的库存', 'public': '公开库存核对'}
 
 
 def show_navigation():
@@ -129,7 +130,8 @@ def show_navigation():
         st.query_params.from_dict({'view': target})
         st.session_state.navigation_route = target
 
-    short = {'全盘扫描': '全盘', '饰品查询': '查询', '买卖提醒': '提醒', '我的库存': '持仓', '公开库存核对': '查库存'}
+    short = {'全盘扫描': '全盘', '市场局势': '局势', '饰品查询': '查询', '买卖提醒': '提醒',
+             '我的库存': '持仓', '公开库存核对': '查库存'}
     with st.container(key='radar_nav'):
         return st.radio('雷达功能', list(ROUTES.values()), format_func=short.get,
                         key='radar_page', on_change=change_page, horizontal=True, label_visibility='collapsed')

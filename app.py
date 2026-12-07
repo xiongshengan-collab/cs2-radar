@@ -10,6 +10,7 @@ import streamlit as st
 
 from dashboard_view import show_alert_status, show_alerts, show_brand, show_navigation, show_public_inventory, show_style
 from inventory_view import purchase_form, show_inventory
+from market_overview_view import show_market_overview
 from market_view import show_market_scan
 from names_zh import DEFAULT_ITEM, extract, resolve, search_candidates, zh
 from radar_core import broad_index, candles, flow_changes, history, indicators, quotes, save, score
@@ -326,6 +327,9 @@ if page == '买卖提醒':
     show_alerts(scan_platforms)
     st.stop()
 show_alert_status()
+if page == '市场局势':
+    show_market_overview(key, scan_platforms)
+    st.stop()
 if page == '公开库存核对':
     show_public_inventory()
     st.stop()

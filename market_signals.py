@@ -245,8 +245,8 @@ def meets_action_score(side, coverage, buy, sell):
             and points >= minimum and points - opposing >= ACTION_MARGIN_MIN)
 
 
-def trend(frame, period, now):
-    label, days = TIMEFRAMES[period]
+def closed_klines(frame, period, now):
+    _, days = TIMEFRAMES[period]
     duration = pd.Timedelta(days=days)
     anchor = pd.Timestamp(now, unit='s', tz='UTC')
     # Treat ambiguous timestamps conservatively and keep one point per period.
@@ -255,7 +255,12 @@ def trend(frame, period, now):
     if period == 'week':
         calendar -= pd.to_timedelta((calendar.dt.dayofweek + 1) % 7, unit='d')
     closed['bucket'] = calendar
-    closed = closed.drop_duplicates('bucket', keep='last')
+    return closed.drop_duplicates('bucket', keep='last'), anchor, duration
+
+
+def trend(frame, period, now):
+    label, _ = TIMEFRAMES[period]
+    closed, anchor, duration = closed_klines(frame, period, now)
     closed['ma5'] = closed.c.rolling(5).mean()
     closed['ma20'] = closed.c.rolling(20).mean()
     chart = [
