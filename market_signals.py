@@ -213,9 +213,9 @@ def assess(frame, platform, history_frame, fee):
         abs(change.get('supply_pct', 0)) >= 20 or abs(change.get('demand_pct', 0)) >= 20
         for change in flow.values()
     )
-    needs_review = candidate is not None or (supply >= MIN_STOCK and demand is not None and (
+    needs_review = bool(candidate is not None or (supply >= MIN_STOCK and demand is not None and (
         meaningful_flow or (max(buy, sell) >= 12 and not flags and not liquidity)
-    ))
+    )))
     return {
         'signal': signal, 'buy': buy if coverage else None, 'sell': sell if coverage else None,
         'coverage': coverage, 'quote_at': int(current.updateTime),

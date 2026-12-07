@@ -7,6 +7,7 @@ from zoneinfo import ZoneInfo
 import streamlit as st
 
 from market_overview import entry_view, index_trend, market_sample
+from market_scan import progress
 from market_signals import TIMEFRAMES
 from radar_core import broad_index, candles
 from steam_mcp import MCPError, call
@@ -113,6 +114,14 @@ def _show_sectors(sectors, sample, platform, hours):
 def show_market_overview(key, platforms):
     st.subheader('市场局势')
     platform = st.selectbox('板块样本平台', list(platforms), format_func=platforms.get, key='overview_platform')
+    try:
+        scan = progress(platform)
+    except sqlite3.Error:
+        st.error('暂时无法读取扫描进度。')
+        return
+    if scan is None or scan['state'] == 'paused':
+        st.warning(scan['note'] if scan and scan['note'] else '所选平台的扫描当前未运行。')
+        st.link_button('打开全盘扫描', '?' + urlencode({'view': 'market', 'platform': platform}))
     if st.button('更新大盘', key='refresh_market_overview'):
         _index.clear(key)
         _index_history.clear(key, 'day')

@@ -39,6 +39,14 @@ def technical_points(days, rising, end):
 
 
 class MarketSignalTests(unittest.TestCase):
+    def test_low_score_with_numeric_history_can_be_saved_as_json(self):
+        frame = quotes([quote('YOUPIN', 103, 20, 20, 102)], now=NOW)
+        prior = pd.DataFrame([{'t': NOW - 3600, 'price': 100., 'supply': 20, 'demand': 20}])
+        result = assess(frame, 'YOUPIN', prior, .025)
+        self.assertGreater(result['buy'], 0)
+        self.assertIs(result['needs_review'], False)
+        self.assertIn('"needs_review": false', scan._result_fields(result)[-1])
+
     def test_buy_needs_daily_and_weekly_confirmation(self):
         reviewed = assess(quotes(book(ask=88, demand=60, bid=87), now=NOW), 'YOUPIN', pd.DataFrame(), .025)
         self.assertEqual(sum(WEIGHTS.values()), 100)

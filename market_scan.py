@@ -4,7 +4,9 @@ import os
 import sqlite3
 import threading
 import time
+import traceback
 from contextlib import closing
+from pathlib import Path
 from uuid import uuid4
 
 import pandas as pd
@@ -870,7 +872,9 @@ def _run(key, run_id, owner, *, until=None):
     except MCPError as exc:
         _finish(run_id, owner, 'paused', f'日周线复核遇到问题。{exc} 已保存进度。')
     except Exception as exc:
-        logging.getLogger(__name__).error('全盘扫描中断（%s）', type(exc).__name__)
+        frames = traceback.extract_tb(exc.__traceback__, limit=-4)
+        location = ' → '.join(f'{Path(frame.filename).name}:{frame.lineno}' for frame in frames)
+        logging.getLogger(__name__).error('全盘扫描中断（%s · %s）', type(exc).__name__, location)
         _finish(run_id, owner, 'paused', '本批未入库，已保留此前进度。可继续扫描。')
 
 
