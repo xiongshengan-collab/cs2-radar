@@ -41,7 +41,6 @@ def purchase_form(item, label, platform, namespace):
 
 def _position_quote(key, item, platform, position, namespace='inventory'):
     identity = (namespace, item, platform)
-    average = position_average(position)
     result = latest_result(platform, item)
     base_quote = result.get('quote_at') if result else None
     if st.button('复核持仓的最新盘口与日周线', key=f'{namespace}_recheck'):
@@ -67,19 +66,17 @@ def _position_quote(key, item, platform, position, namespace='inventory'):
         st.info('当前有效卖出参照不足，点击上方获取新的报价。')
         return
     observed = datetime.fromtimestamp(quote_at, tz=ZoneInfo('Asia/Shanghai')).strftime('%m-%d %H:%M')
-    check = show_volume(item, namespace, result.get('technical'))
-    result = with_volume_score(result, check, time.time())
-    st.write(f'**{SIGNALS[result["signal"]]}** · {result["reason"]}')
-    show_trade_plan(result, position, f'{namespace}_plan_{platform}_{item}')
-    net = result['metrics'].get('net_bid')
-    st.caption(f'北京时间 {observed} · 估算卖出费率 {result["fee"]:.1%}')
-    if net is not None:
-        st.metric('每件净收入估算', f'{net:,.2f}', f'{net - average:+,.2f} 每件盈亏' if average is not None else None)
-    long = result.get('long')
-    if long:
-        st.write(f'{long["trend"]} · {long["score"]:.1f}/100 · {long["evidence"]}')
-    for pattern in result.get('patterns', []):
-        st.info(f'{pattern["label"]} · {pattern["evidence"]}')
+    summary = st.container()
+    with st.expander('核对成交与盘面记录'):
+        check = show_volume(item, namespace, result.get('technical'), embedded=True)
+        result = with_volume_score(result, check, time.time())
+        for pattern in result.get('patterns', []):
+            st.markdown(f'**{pattern["label"]}** · {pattern["evidence"]}')
+            if pattern.get('invalidation'):
+                st.caption(pattern['invalidation'])
+    with summary:
+        st.caption(f'报价于北京时间 {observed} · 估算卖出费率 {result["fee"]:.1%}')
+        show_trade_plan(result, position, f'{namespace}_plan_{platform}_{item}')
 
 
 def _current_review(result, now):

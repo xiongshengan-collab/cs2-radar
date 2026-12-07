@@ -12,6 +12,7 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
+from decision_summary import decision_evidence
 from market_population import POPULATION_MAX, POPULATION_MIN, POPULATION_TTL
 from market_signals import ACTION_QUOTE_AGE, with_volume_score
 from market_volume import SALES_SCHEMA, early_volume_conflict, volume_blocks, volume_check
@@ -103,11 +104,12 @@ def record_buy_alert(connection, row, now):
     ).fetchone()
     if recent and (not strong or strong_sent):
         return False
+    reason = '\n\n'.join(decision_evidence(scored))
     connection.execute(
         """INSERT INTO market_alerts(platform,item,label,score,quote_at,created_at,max_price,target,reason,state)
            VALUES (?,?,?,?,?,?,?,?,?,?)""",
         (row['platform'], row['item'], row['label'], row['buy'], row['quote_at'], int(now),
-         str(plan['price']), str(plan['target']), scored['reason'], 'pending' if strong else 'app'),
+         str(plan['price']), str(plan['target']), reason, 'pending' if strong else 'app'),
     )
     return True
 
@@ -189,6 +191,7 @@ def notify_exit(row, now, *, api=None):
     if not plan['steps']:
         return False
     metric = row['metrics']
+    reason = '\n\n'.join(decision_evidence(row))
     key = push_key()
     with closing(_db()) as connection, connection:
         connection.execute('BEGIN IMMEDIATE')
@@ -201,7 +204,7 @@ def notify_exit(row, now, *, api=None):
         if recent is not None and (recent['state'] != 'app' or not send):
             return False
         fields = (row['sell'], quantity, row['quote_at'], int(now), str(plan['price']),
-                  f'{metric["net_bid"]:.2f}', row['reason'], 'sending' if send else 'app', int(now) if send else None)
+                  f'{metric["net_bid"]:.2f}', reason, 'sending' if send else 'app', int(now) if send else None)
         if recent is None:
             alert_id = connection.execute(
                 '''INSERT INTO market_exit_alerts(platform,item,label,score,quantity,quote_at,created_at,price,net,reason,state,push_attempt_at)
@@ -217,7 +220,7 @@ def notify_exit(row, now, *, api=None):
         title = f'CS2 持仓出手提醒 {row["sell"]:.1f} 分'
         message = (f'{label} · {row["item"]}\n\n平台 {row["platform"]}，核对持有 {quantity} 件。'
                    f'参考求购 ¥{plan["price"]}，扣费后约 ¥{metric["net_bid"]:.2f} / 件。'
-                   f'请先核对 Steam 可交易件数，再在「我的库存」查看分批计划。\n\n{row["reason"]}')
+                   f'请先核对 Steam 可交易件数，再在「我的库存」查看分批计划。\n\n{reason}')
         state = send_wechat(title, message, key=key, api=api)
         with closing(_db()) as connection, connection:
             connection.execute('UPDATE market_exit_alerts SET state=? WHERE id=?', (state, alert_id))

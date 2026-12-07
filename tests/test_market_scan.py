@@ -12,7 +12,7 @@ import pandas as pd
 
 import market_scan as scan
 from market_signals import (
-    BUY_SCORE_MIN, EARLY_BUY_MIN, WEIGHTS, assess, candle_wicks, confirm, market_patterns, reclassify_risk,
+    BUY_SCORE_MIN, EARLY_BUY_MIN, WEIGHTS, assess, behavior_note, candle_wicks, confirm, market_patterns, reclassify_risk,
     trend, with_volume_score,
 )
 from radar_core import candles, quotes, save
@@ -213,6 +213,27 @@ class MarketSignalTests(unittest.TestCase):
         weekly = trend(weekly_frame, 'week', NOW)
         self.assertEqual(confirm(reviewed, {'day': daily, 'week': weekly})['signal'], 'sell')
         self.assertIn('已持有', reviewed['reason'])
+
+    def test_confirmed_trap_scores_the_sell_side_and_explains_the_buy_block(self):
+        end = pd.Timestamp('2026-12-06', tz='Asia/Shanghai')
+        def direction(rising):
+            return {label: trend(technical_points(span, rising, end), label, NOW)
+                    for label, span in (('day', 1), ('week', 7))}
+
+        trap = {'kind': 'bull_trap', 'label': '疑似诱多形态', 'period': 'day',
+                'confidence': 'confirmed', 'evidence': '后一根收盘继续跌破实体下沿。'}
+        waiting = {'kind': 'inside_setup', 'label': '内包整理', 'period': 'week', 'confidence': 'pending'}
+        with patch('market_signals.market_patterns', return_value=({'score': 65}, [trap, waiting])):
+            sell = assess(quotes(book(ask=111, demand=5, bid=109), now=NOW), 'YOUPIN', pd.DataFrame(), .025)
+            confirm(sell, direction(False))
+            self.assertEqual(sell['signal'], 'sell')
+            self.assertIn('+1.0 分', behavior_note(sell, 'sell'))
+            self.assertIn('观察线索 周线内包整理', behavior_note(sell, 'sell'))
+            buy = assess(quotes(book(ask=88, demand=60, bid=87), now=NOW), 'YOUPIN', pd.DataFrame(), .025)
+            confirm(buy, direction(True))
+            self.assertEqual(buy['signal'], 'wait')
+            self.assertIn('-1.0 分', behavior_note(buy, 'buy'))
+            self.assertIn('暂缓原因 疑似诱多形态', behavior_note(buy, 'buy'))
 
     def test_breakout_grade_limits_bonus_when_price_is_extended(self):
         end = pd.Timestamp('2026-12-06', tz='Asia/Shanghai')

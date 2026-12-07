@@ -22,6 +22,31 @@ def decision(side, score):
 
 
 class DecisionQualityTests(unittest.TestCase):
+    def test_wait_card_combines_the_blocking_pattern_with_price_volume_and_orders(self):
+        row = decision('buy', 65)
+        row.update(
+            signal='wait', candidate='buy', reason='确认反向收盘，等待价格重新确认。',
+            flags=['报价波动较大，核对当前挂单。'],
+            behavior_block={'side': 'buy', 'label': '日线疑似诱多'},
+            patterns=[{'kind': 'bull_trap', 'period': 'day', 'label': '疑似诱多', 'confidence': 'confirmed'}],
+            rules=[{'side': 'buy', 'behavior_points': -1}],
+            flow={'24': {'elapsed_hours': 24, 'supply_pct': 25}},
+            volume_check={'periods': {'day': {
+                'status': 'conflict', 'sales': {'label': '放量下跌', 'volume': 25, 'multiple': 2},
+            }}},
+        )
+        app = AppTest.from_string(
+            'from trade_plan_view import show_trade_plan\n'
+            f'show_trade_plan({row!r}, None, "combined_test")'
+        ).run()
+        self.assertFalse(app.exception)
+        self.assertEqual(app.markdown[0].value, '#### 综合判断 · 继续观察')
+        self.assertFalse(app.expander)
+        rendered = ' '.join(block.value for block in app.markdown)
+        for expected in ('放量下跌', '周线偏强', '长线 64.0/100', '日线疑似诱多', '-1.0 分',
+                         '近价求购 5 件', '在售 +25.0%', '报价波动较大'):
+            self.assertIn(expected, rendered)
+
     def test_zero_budget_is_distinct_from_preview_through_ui(self):
         row = decision('buy', 60)
         app = AppTest.from_string(

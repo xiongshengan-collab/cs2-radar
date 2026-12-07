@@ -15,9 +15,10 @@ JOINT_LABELS = {
 }
 
 
-def show_volume(item, scope, technical):
+def show_volume(item, scope, technical, *, embedded=False):
     key = f'sales_{scope}_{item}'
-    with st.expander('成交量与 K 线一起看', expanded=True):
+    panel = st.container() if embedded else st.expander('成交量与 K 线一起看', expanded=True)
+    with panel:
         st.caption('K 线使用当前查看的平台。成交件数与成交中位价来自 Skinport 同款同外观，反映该平台的成交。')
         try:
             fetched_at, versions = read_sales(item)

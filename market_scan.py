@@ -11,13 +11,15 @@ from uuid import uuid4
 
 import pandas as pd
 
+from decision_summary import decision_evidence
 from market_alerts import SCHEMA as ALERT_SCHEMA, deliver_next, notify_exit, record_buy_alert
 from market_population import (
     PAGE_INTERVAL, POPULATION_MAX, POPULATION_MIN, POPULATION_TTL, USER_AGENT,
     PopulationError, fetch_counts, page_client, read_robots,
 )
 from market_signals import (
-    ACTION_QUOTE_AGE, BEHAVIOR_VERSION, EARLY_BUY_MIN, TIMEFRAMES, assess, confirm, market_patterns, reclassify_risk, trend,
+    ACTION_QUOTE_AGE, BEHAVIOR_VERSION, EARLY_BUY_MIN, TIMEFRAMES, assess, confirm,
+    market_patterns, reclassify_risk, trend,
     with_volume_score,
 )
 from market_volume import (
@@ -1013,7 +1015,8 @@ def _confirm_notification_quote(key, alert):
             or current['metrics']['ask'] > float(alert['max_price'])):
         _update_checked_signal(alert, current)
         return False
-    return {'score': scored['buy'], 'max_price': plan['price'], 'target': plan['target'], 'reason': scored['reason']}
+    reason = '\n\n'.join(decision_evidence(row))
+    return {'score': scored['buy'], 'max_price': plan['price'], 'target': plan['target'], 'reason': reason}
 
 
 def _check_holding(key, platform, fee):

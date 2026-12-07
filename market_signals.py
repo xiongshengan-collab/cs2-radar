@@ -25,10 +25,15 @@ BUY_STRONG = 75
 EARLY_BUY_MIN = 42
 EARLY_BUY_MAX = 59.9
 EARLY_WEEK_MAX = 12
-BEHAVIOR_VERSION = 3
+BEHAVIOR_VERSION = 4
 CANDLE_PATTERN_DIRECTIONS = {
     'morning_star': 1, 'evening_star': -1, 'bullish_engulfing': 1, 'bearish_engulfing': -1,
     'inside_breakout': 1, 'inside_breakdown': -1, 'double_bottom': 1, 'double_top': -1,
+}
+BEHAVIOR_DIRECTIONS = {
+    **CANDLE_PATTERN_DIRECTIONS,
+    'bull_trap': -1, 'bear_trap': 1, 'upper_rejection': -1, 'lower_rejection': 1,
+    'distribution': -1, 'failed_breakout': -1, 'accumulation': 1, 'accumulation_watch': 1, 'shakeout': 1,
 }
 BUY_MAX_ADJUSTMENT = 6
 ACTION_SCORE_MIN = 50
@@ -718,11 +723,41 @@ def _opposing_behavior(patterns, side):
 
 
 def _pattern_adjustment(patterns, side):
-    directions = {CANDLE_PATTERN_DIRECTIONS[p['kind']] for p in patterns}
+    directions = {BEHAVIOR_DIRECTIONS[p['kind']] for p in patterns}
     label = '、'.join(dict.fromkeys(p['label'] for p in patterns))
     if len(directions) != 1:
         return 0, f'{label}方向冲突'
     return directions.pop() * (1 if side == 'buy' else -1), label
+
+
+def behavior_note(row, side):
+    patterns = row.get('patterns') or []
+    if not patterns:
+        return ''
+    points = sum(rule.get('behavior_points', 0) for rule in row.get('rules', []) if rule['side'] == side)
+    wanted = 1 if side == 'buy' else -1
+    support, conflict, observe = [], [], []
+    block = row.get('behavior_block') or {}
+    for pattern in patterns:
+        label = TIMEFRAMES.get(pattern.get('period'), ('',))[0] + pattern['label']
+        direction = BEHAVIOR_DIRECTIONS.get(pattern['kind'])
+        status = pattern.get('confidence')
+        if status in ('shape', 'short_book', 'pending', 'failed') or direction is None:
+            observe.append(label)
+        elif direction == wanted:
+            support.append(label)
+        else:
+            conflict.append(label)
+    direction_label = '买入' if side == 'buy' else '出手'
+    parts = [f'盘面计入日周线 {points:+.1f} 分（{direction_label}方向）。']
+    if block.get('side') == side:
+        parts.append(f'暂缓原因 {block["label"]}。')
+    for prefix, names in (('支持方向', support), ('反向证据', conflict), ('观察线索', observe)):
+        if names:
+            parts.append(f'{prefix} {"、".join(list(dict.fromkeys(names))[:3])}。')
+    if any(p['kind'] in ('accumulation', 'accumulation_watch', 'distribution') for p in patterns):
+        parts.append('挂单变化由供需项评估。')
+    return ' '.join(parts)
 
 
 def _pattern_grade(grade, patterns, side):
@@ -754,7 +789,10 @@ def with_volume_score(row, check, now):
 def confirm(result, technical, *, now=None):
     long, patterns = market_patterns(result, technical)
     priced_patterns = {
-        period: [p for p in patterns if p.get('period') == period and p['kind'] in CANDLE_PATTERN_DIRECTIONS]
+        period: [p for p in patterns if p.get('period') == period and (
+            p['kind'] in CANDLE_PATTERN_DIRECTIONS
+            or (p['kind'] in ('bull_trap', 'bear_trap') and p.get('confidence') == 'confirmed')
+        )]
         for period in TIMEFRAMES
     }
     for period, (name, _) in TIMEFRAMES.items():
@@ -765,10 +803,13 @@ def confirm(result, technical, *, now=None):
         evidence = observed['evidence']
         grade = observed.get('grade')
         rule.pop('adjusted_grade', None)
+        behavior_points = 0
         if grade and side in ('buy', 'sell'):
             if priced_patterns[period]:
+                base = grade['points']
                 grade = _pattern_grade(grade, priced_patterns[period], side)
                 rule['adjusted_grade'] = grade
+                behavior_points = grade['points'] - base
             points = grade['points']
             evidence += (f'趋势结构 {grade["trend"]} 分，动能 {grade["momentum"]} 分，'
                          f'支撑压力 {grade["swing"]} 分。')
@@ -776,22 +817,24 @@ def confirm(result, technical, *, now=None):
                 evidence += f'短期拉伸扣回 {grade["brake"]} 分。'
             if priced_patterns[period]:
                 evidence += f'{grade["swing_notes"][-1]}。'
-        rule.update(side=side, evidence=evidence, points=points)
+        rule.update(side=side, evidence=evidence, points=points, behavior_points=behavior_points)
     candidate = result['candidate']
     early = early_week_evidence(technical, long) if candidate == 'buy' and result.get('buy_setup') else None
     if early:
         week_rule = next(rule for rule in result['rules'] if rule['name'] == '周线')
         points, evidence = early
+        behavior_points = 0
         if priced_patterns['week']:
             adjustment, label = _pattern_adjustment(priced_patterns['week'], 'buy')
             revised = max(0, min(EARLY_WEEK_MAX, points + adjustment))
             evidence += f'{label}，企稳分调整 {revised - points:+.1f}。'
+            behavior_points = revised - points
             points = revised
-        week_rule.update(side='buy', points=points, evidence=evidence)
+        week_rule.update(side='buy', points=points, evidence=evidence, behavior_points=behavior_points)
     coverage, buy, sell = _totals(result['rules'])
     result.update(coverage=coverage, buy=buy, buy_raw=buy, sell=sell, technical=technical, long=long,
                   patterns=patterns, behavior_version=BEHAVIOR_VERSION, buy_stage=None,
-                  buy_base=buy, buy_volume_points={})
+                  behavior_block=None, buy_base=buy, buy_volume_points={})
     if candidate is None:
         return result
     opposing = _opposing_behavior(patterns, candidate)
@@ -801,7 +844,8 @@ def confirm(result, technical, *, now=None):
         metric = result['metrics']
         limit = early_entry_limit(technical, metric)
         if opposing:
-            result.update(signal='wait', reason=f'周线有企稳迹象，同时出现{opposing["label"]}。等待价格重新确认。')
+            result.update(signal='wait', behavior_block=dict(side=candidate, label=opposing['label']),
+                          reason=f'周线有企稳迹象，同时出现{opposing["label"]}。等待价格重新确认。')
         elif limit is None or metric['ask'] > limit:
             price = (f'在售价 {metric["ask"]:,.2f} 高于试单限价 {limit:,.2f}。'
                      if limit is not None else '暂时算不出试单限价。')
@@ -828,7 +872,8 @@ def confirm(result, technical, *, now=None):
     elif long is None:
         result.update(signal='wait', reason='长线周线样本不足，暂不确认买入或出手方向。')
     elif opposing:
-        result.update(signal='wait', reason=f'出现{opposing["label"]}，先复核支撑和压力。{opposing["evidence"]}')
+        result.update(signal='wait', behavior_block=dict(side=candidate, label=opposing['label']),
+                      reason=f'出现{opposing["label"]}，先复核支撑和压力。{opposing["evidence"]}')
     elif candidate == 'buy' and long['score'] < 40:
         result.update(signal='wait', reason='长线结构偏弱，等待周线修复。')
     elif not meets_action_score(candidate, coverage, score, sell, buy):

@@ -7,6 +7,7 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
+from decision_summary import TREND_LABELS, decision_evidence
 from inventory import holdings
 from inventory_view import purchase_form
 from market_population import POPULATION_MAX, POPULATION_MIN, item_url
@@ -26,7 +27,6 @@ from trade_plan_view import show_trade_plan
 
 STATE = {'running': '扫描中', 'pausing': '当前批次结束后暂停', 'paused': '已暂停', 'done': '已完成'}
 BOARDS = {'买入候选': 'buy', '折价观察': 'watch', '异动跟踪': 'supply', '出手候选': 'sell', '全部结果': 'all'}
-TREND_LABELS = {'buy': '偏强', 'sell': '偏弱', 'neutral': '方向未确认', 'missing': '待核验'}
 BEHAVIOR_EVIDENCE = {
     'shape': '影线或价格形态', 'confirmed': '有下一根收盘验证',
     'book': '有 24 小时盘口变化', 'short_book': '有短时盘口变化',
@@ -223,9 +223,11 @@ def _behavior_board(run_id, detail_key):
     if not rows:
         st.info('近期复核结果里暂无这类证据。')
         return
+    now = time.time()
     st.dataframe([{
         '饰品': row['label'], '周期': TIMEFRAMES.get(pattern.get('period'), ('盘口',))[0],
         '观察': pattern['label'], '证据级别': BEHAVIOR_EVIDENCE.get(pattern.get('confidence'), '盘口线索'),
+        '买卖判断': _judgment(row, now),
         '触发依据': pattern['evidence'], '复核价位': pattern.get('invalidation'), '报价时间': _local_time(row['quote_at']),
     } for row in rows for pattern in row['patterns'] if not kinds or pattern['kind'] in kinds], hide_index=True)
     labels = {row['item']: row['label'] for row in rows}
@@ -266,15 +268,19 @@ def _reason_card(row, current_run, key, position):
         st.caption(f'手动复核于 {_local_time(cached["checked"])}（北京时间）。')
     if row['quote_at'] is not None and time.time() - row['quote_at'] > QUOTE_MAX_AGE:
         st.warning('此报价已过期，以下分数仅供回看。')
-    check = show_volume(row['item'], 'market', row.get('technical'))
-    row = with_volume_score(row, check, time.time())
-    st.write(f'**{_judgment(row, time.time())}** · {row["reason"]}')
-    show_trade_plan(row, position, f'market_plan_{current_run["platform"]}_{row["item"]}')
-    for flag in row['flags']:
-        st.warning(flag)
-    for note in row.get('notes', []):
-        st.caption(note)
+    summary = st.container()
     purchase_form(row['item'], row['label'], current_run['platform'], 'market')
+    with st.expander('核对原始数据和日周线'):
+        check = show_volume(row['item'], 'market', row.get('technical'), embedded=True)
+        now = time.time()
+        row = with_volume_score(row, check, now)
+        _raw_review(row)
+    with summary:
+        show_trade_plan(row, position, f'market_plan_{current_run["platform"]}_{row["item"]}',
+                        judgment=_judgment(row, now))
+
+
+def _raw_review(row):
     people = row.get('holders')
     population = f'存世量 {row["population"]:,} 件 · 核验于 {_local_time(row["population_at"])}'
     if people:
@@ -285,7 +291,7 @@ def _reason_card(row, current_run, key, position):
         st.caption(f'从 {row["first_wear"]} 向下查了 {row["wear_attempts"]} 档，当前外观为 {row["wear"]}。')
     metric = row['metrics']
     summary = {
-        '在售价': metric.get('ask'), '接口求购价': metric.get('bid'),
+        '在售价': metric.get('ask'), '接口求购价': metric.get('raw_bid'),
         '接口在售量': metric.get('raw_supply'), '接口求购量': metric.get('raw_demand'),
         '近价求购参考量': metric.get('demand'),
         '参考买入上限': metric.get('buy_ceiling'),
@@ -311,6 +317,7 @@ def _reason_card(row, current_run, key, position):
         st.dataframe([{
             '规则': rule['name'], '权重': rule['weight'],
             '买入分': rule['points'] if rule['side'] == 'buy' else 0 if rule['side'] != 'missing' else None,
+            '盘面调整': rule.get('behavior_points'),
             '成交佐证调整': adjustments.get('day') if rule['name'] == '日线'
                             else adjustments.get('week') if rule['name'] == '周线' else None,
             '出手分': rule['points'] if rule['side'] == 'sell' else 0 if rule['side'] != 'missing' else None,
@@ -374,17 +381,11 @@ def _candidate_cards(rows, now, view_key, positions):
                     f'<strong>{escape(row["label"])}</strong><span>{escape(badge)}</span></div>',
                     unsafe_allow_html=True,
                 )
-                if plan:
-                    st.write(f'{title} · {plan["summary"]}')
-                else:
-                    st.write(row['reason'])
-                    if judgment == '折价观察':
-                        trends = row.get('technical') or {}
-                        labels = [f'{label}{TREND_LABELS[trends.get(period, {}).get("side", "missing")]}'
-                                  for period, (label, _) in TIMEFRAMES.items()]
-                        st.caption(f'参考限价 ¥{metric["buy_ceiling"]:,.2f} · ' + ' · '.join(labels))
-                if row.get('volume_check'):
-                    st.caption(row['volume_check']['label'])
+                action = f'{title} · {plan["summary"]}' if plan else judgment
+                st.write(f'**{action}**')
+                st.caption(' '.join(decision_evidence(row, compact=True)))
+                if not plan and judgment == '折价观察' and metric.get('buy_ceiling') is not None:
+                    st.caption(f'参考限价 ¥{metric["buy_ceiling"]:,.2f}')
                 st.caption(f'在售 {ask} · 求购 {bid} · 报价 {_local_time(row["quote_at"])}')
                 held = positions.get(row['item'], {}).get('quantity', 0)
                 if held:
@@ -446,12 +447,11 @@ def _comparison_table(rows, now, view_key):
             '有效' if row['quote_at'] >= cutoff else '已过期'
         ) if row['quote_at'] is not None else '报价不足',
         '买入分': row['buy'], '出手分': row['sell'], '覆盖分 / 100': row['coverage'],
-        '量价结论': row['volume_check']['label'] if row.get('volume_check') else None,
-        '存世量': row['population'], '长线分': row['long']['score'] if row.get('long') else None,
-        '盘面迹象': '、'.join(pattern['label'] for pattern in row.get('patterns', [])),
+        '综合依据': ' '.join(decision_evidence(row, compact=True)),
+        '存世量': row['population'],
         '在售价': row['metrics'].get('ask'), '接口在售量': row['metrics'].get('raw_supply'),
         '近价求购参考量': row['metrics'].get('demand'),
-        '报价时间': _local_time(row['metrics'].get('source_time')), '理由': row['reason'],
+        '报价时间': _local_time(row['metrics'].get('source_time')),
     } for row in rows], hide_index=True)
 
 
