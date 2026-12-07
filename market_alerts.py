@@ -13,8 +13,8 @@ from zoneinfo import ZoneInfo
 import httpx
 
 from market_population import POPULATION_MAX, POPULATION_MIN, POPULATION_TTL
-from market_signals import ACTION_QUOTE_AGE
-from market_volume import SALES_SCHEMA, volume_blocks, volume_check
+from market_signals import ACTION_QUOTE_AGE, with_volume_score
+from market_volume import SALES_SCHEMA, early_volume_conflict, volume_blocks, volume_check
 from names_zh import is_stattrak, non_stattrak_sql
 from radar_core import db
 from steam_watch import monitored_positions
@@ -32,7 +32,8 @@ logging.getLogger('httpx').setLevel(logging.WARNING)
 LIVE_OBSERVATION = f"""
     FROM market_latest l JOIN market_items m ON m.run_id=l.run_id AND m.item=l.item
     JOIN market_population p ON p.item=l.item
-    WHERE l.platform=a.platform AND l.item=a.item AND m.signal='buy'
+    WHERE l.platform=a.platform AND l.item=a.item
+    AND (m.signal='buy' OR (m.signal='wait' AND json_extract(m.detail,'$.candidate')='buy'))
     AND {non_stattrak_sql('a.item')}
     AND m.quote_at=a.quote_at AND m.buy=a.score AND a.state NOT IN ('changed','expired')
     AND a.quote_at BETWEEN :quote_after AND :quote_before
@@ -86,22 +87,27 @@ def push_key():
 
 
 def record_buy_alert(connection, row, now):
-    if row['signal'] != 'buy' or is_stattrak(row['item']):
+    if is_stattrak(row['item']):
         return False
-    plan = trade_plan(row, now)
-    if not plan['ready']:
+    scored = with_volume_score(row, row.get('volume_check'), now)
+    if scored['signal'] != 'buy':
         return False
-    recent_score = connection.execute(
-        'SELECT MAX(score) FROM market_alerts WHERE platform=? AND item=? AND created_at>=?',
-        (row['platform'], row['item'], now - COOLDOWN),
-    ).fetchone()[0]
-    if recent_score is not None and (row['buy'] < BUY_STRONG or recent_score >= BUY_STRONG):
+    plan = trade_plan(scored, now)
+    if not plan or not plan['ready']:
+        return False
+    strong = row['buy'] >= BUY_STRONG and scored['buy'] >= BUY_STRONG
+    recent, strong_sent = connection.execute(
+        """SELECT COUNT(*), MAX(score>=? AND state!='app')
+           FROM market_alerts WHERE platform=? AND item=? AND created_at>=?""",
+        (BUY_STRONG, row['platform'], row['item'], now - COOLDOWN),
+    ).fetchone()
+    if recent and (not strong or strong_sent):
         return False
     connection.execute(
         """INSERT INTO market_alerts(platform,item,label,score,quote_at,created_at,max_price,target,reason,state)
            VALUES (?,?,?,?,?,?,?,?,?,?)""",
         (row['platform'], row['item'], row['label'], row['buy'], row['quote_at'], int(now),
-         str(plan['price']), str(plan['target']), row['reason'], 'pending' if row['buy'] >= BUY_STRONG else 'app'),
+         str(plan['price']), str(plan['target']), scored['reason'], 'pending' if strong else 'app'),
     )
     return True
 
@@ -120,9 +126,13 @@ def latest_alerts():
     for row in rows:
         alert = dict(row)
         detail = alert.pop('live_detail')
-        technical = json.loads(detail).get('technical') if detail else None
-        check = volume_check(technical, alert.pop('fetched_at'), json.loads(alert.pop('versions') or '[]'), now)
-        alert['is_current'] = detail is not None and not volume_blocks(check, 'buy', now)
+        base = json.loads(detail) if detail else {}
+        check = volume_check(base.get('technical'), alert.pop('fetched_at'), json.loads(alert.pop('versions') or '[]'), now)
+        scored = with_volume_score(base, check, now)
+        early_conflict = scored.get('buy_stage') == 'early' and early_volume_conflict(check, now)
+        alert['is_current'] = (detail is not None and scored.get('signal', 'buy') == 'buy'
+                               and not early_conflict and not volume_blocks(check, 'buy', now))
+        alert['current_score'] = scored.get('buy') if alert['is_current'] else None
         output.append(alert)
     return output
 

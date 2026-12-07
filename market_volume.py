@@ -12,6 +12,8 @@ SALES_BATCH = 12
 SALES_TTL = 30 * 60
 SALES_STALE = 2 * 60 * 60
 REQUEST_INTERVAL = 60
+VOLUME_POINTS_PER_PERIOD = 2
+MAX_BUY_VOLUME_POINTS = 2 * VOLUME_POINTS_PER_PERIOD
 SALES_WINDOWS = {'24h': 'last_24_hours', '7d': 'last_7_days', '30d': 'last_30_days'}
 SALES_SCHEMA = """
 CREATE TABLE IF NOT EXISTS skinport_sales (
@@ -212,3 +214,15 @@ def early_volume_conflict(check, now):
         return False
     return any((entry.get('sales') or {}).get('direction') == 'sell'
                for entry in check.get('periods', {}).values())
+
+
+def buy_volume_points(check, now, *, early):
+    if not check or now is None or not 0 <= now - check['fetched_at'] <= SALES_STALE:
+        return {}
+    points = {}
+    for period, entry in check['periods'].items():
+        valid_kline = entry['kline'] == 'buy' or (early and period == 'week' and entry['kline'] == 'neutral')
+        sales = (entry.get('sales') or {}).get('direction')
+        if valid_kline and sales in ('buy', 'sell'):
+            points[period] = VOLUME_POINTS_PER_PERIOD if sales == 'buy' else -VOLUME_POINTS_PER_PERIOD
+    return points

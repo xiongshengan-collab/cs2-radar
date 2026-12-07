@@ -11,7 +11,9 @@ import httpx
 import pandas as pd
 
 import market_scan as scan
-from market_signals import BUY_SCORE_MIN, EARLY_BUY_MIN, WEIGHTS, assess, confirm, market_patterns, reclassify_risk, trend
+from market_signals import (
+    BUY_SCORE_MIN, EARLY_BUY_MIN, WEIGHTS, assess, confirm, market_patterns, reclassify_risk, trend, with_volume_score,
+)
 from radar_core import candles, quotes, save
 from steam_mcp import MCPError
 from trade_plan import trade_plan
@@ -154,6 +156,48 @@ class MarketSignalTests(unittest.TestCase):
         self.assertTrue(trade_plan(row | {'volume_check': opposing | {'fetched_at': NOW - 7201}}, NOW)['ready'])
         failed = week | {'chart': [*week['chart'][:-1], week['chart'][-1] | {'l': 1}]}
         self.assertEqual(confirm(result, {'day': day, 'week': failed})['signal'], 'wait')
+
+    def test_volume_can_promote_a_borderline_early_trial_and_expires(self):
+        result = assess(quotes(book(ask=88, demand=6, bid=87), now=NOW), 'YOUPIN', pd.DataFrame(), .025)
+        end = pd.Timestamp('2026-12-06', tz='Asia/Shanghai')
+        day = trend(technical_points(1, True, end), 'day', NOW) | {'strength': 2}
+        week = trend(technical_points(7, True, end), 'week', NOW)
+        week.update(side='neutral', long=week['long'] | {'position': 25, 'score': 15})
+        confirm(result, {'day': day, 'week': week})
+        self.assertEqual(result['signal'], 'wait')
+        self.assertLess(result['buy'], EARLY_BUY_MIN)
+        check = {'fetched_at': NOW, 'blocked_side': None, 'periods': {
+            'day': {'kline': 'buy', 'sales': {'direction': 'buy'}},
+        }}
+        rated = with_volume_score(result, check, NOW)
+        self.assertEqual((rated['signal'], rated['buy_volume_points']), ('buy', {'day': 2}))
+        self.assertAlmostEqual(rated['buy'], result['buy'] + 2)
+        self.assertEqual(result['signal'], 'wait')
+        expired = with_volume_score(rated, None, NOW + 7201)
+        self.assertEqual((expired['signal'], expired['buy']), ('wait', result['buy']))
+        falling = check | {'periods': {'day': {'kline': 'buy', 'sales': {'direction': 'sell'}}}}
+        downgraded = with_volume_score(rated, falling, NOW)
+        self.assertEqual((downgraded['signal'], downgraded['buy_volume_points']), ('wait', {'day': -2}))
+
+        item = 'AK-47 | Volume Test (Factory New)'
+        now = time.time()
+        sales = [{'version': None, 'windows': {
+            '24h': {'volume': 10, 'median': 110}, '7d': {'volume': 40, 'median': 100},
+            '30d': {'volume': 200, 'median': 100},
+        }}]
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {
+            'RADAR_DB': str(Path(tmp) / 'volume.sqlite3'),
+        }):
+            with closing(scan._connect()) as connection, connection:
+                run_id = scan._new_round(connection, 'YOUPIN', .025, 'owner', now)
+                connection.execute('INSERT INTO market_population VALUES (?,?,?)', (item, 25_000, now))
+                connection.execute('INSERT INTO market_latest VALUES (?,?,?,?,0)', ('YOUPIN', 'volume', run_id, item))
+                connection.execute('INSERT INTO market_items VALUES (?,?,?,?,?,?,?,?,?,?)',
+                                   (run_id, item, '成交测试') + scan._result_fields(result | {'quote_at': int(now)}))
+                connection.execute('INSERT INTO skinport_sales VALUES (?,?,?)', (item, now, json.dumps(sales)))
+            picks = scan.standings(run_id, 'buy')
+            self.assertEqual([(row['item'], row['buy_volume_points']) for row in picks], [(item, {'day': 2})])
+            self.assertEqual(scan.standings(run_id, 'watch'), [])
 
     def test_sell_still_needs_both_periods_and_insufficient_data_can_block_it(self):
         reviewed = assess(quotes(book(ask=110, demand=5, bid=108), now=NOW), 'YOUPIN', pd.DataFrame(), .025)

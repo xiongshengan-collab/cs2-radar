@@ -1,11 +1,12 @@
 from decimal import Decimal, ROUND_DOWN, ROUND_UP
 
 from market_population import POPULATION_MAX, POPULATION_MIN, POPULATION_TTL
-from market_signals import ACTION_QUOTE_AGE, MIN_STOCK, TIMEFRAMES, early_entry_limit, early_week_evidence, meets_action_score
+from market_signals import (
+    ACTION_QUOTE_AGE, BUY_STRONG, MIN_STOCK, TIMEFRAMES, early_entry_limit, early_week_evidence, meets_action_score,
+)
 from market_volume import early_volume_conflict, volume_blocks
 from radar_core import MAX_EFFECTIVE_SPREAD
 
-BUY_STRONG = 75
 SELL_STRONG = 70
 RETURN_FLOOR = Decimal('1.02')
 CENT = Decimal('.01')

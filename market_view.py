@@ -14,6 +14,7 @@ from market_scan import inspect_item, pause_scan, progress, standings, start_sca
 from market_signals import (
     ACTION_COVERAGE_MIN, ACTION_MARGIN_MIN, ACTION_QUOTE_AGE, ACTION_SCORE_MIN,
     BUY_SCORE_MIN, EARLY_BUY_MIN, SIGNALS, SUPPLY_STATES, SUPPLY_WINDOWS, TIMEFRAMES, meets_action_score,
+    with_volume_score,
 )
 from market_volume import early_volume_conflict, volume_blocks
 from market_volume_view import show_volume
@@ -135,7 +136,8 @@ def _reason_card(row, current_run, key, position):
         st.caption(f'手动复核于 {_local_time(cached["checked"])}（北京时间）。')
     if row['quote_at'] is not None and time.time() - row['quote_at'] > QUOTE_MAX_AGE:
         st.warning('此报价已过期，以下分数仅供回看。')
-    row = dict(row, volume_check=show_volume(row['item'], 'market', row.get('technical')))
+    check = show_volume(row['item'], 'market', row.get('technical'))
+    row = with_volume_score(row, check, time.time())
     st.write(f'**{_judgment(row, time.time())}** · {row["reason"]}')
     show_trade_plan(row, position, f'market_plan_{current_run["platform"]}_{row["item"]}')
     for flag in row['flags']:
@@ -168,13 +170,19 @@ def _reason_card(row, current_run, key, position):
             difference = metric['net_bid'] - cost
             st.caption(f'按当前求购报价扣费估算，每件盈亏 {difference:+,.2f}（{difference / cost:+.1%}）。')
     if row['rules']:
-        raw = row.get('buy_raw')
-        if raw is not None and row['buy'] != raw:
-            adjustment = '企稳档封顶' if row.get('buy_stage') == 'early' else '缺项校正'
-            st.caption(f'原始买入分 {raw:.1f} · 有效项覆盖 {row["coverage"]}/100 · {adjustment}后 {row["buy"]:.1f} 分。')
+        base = row.get('buy_base')
+        adjustments = row.get('buy_volume_points', {})
+        if base is not None and row.get('candidate') == 'buy':
+            day, week = adjustments.get('day', 0), adjustments.get('week', 0)
+            st.caption(f'基础买入分 {base:.1f} · 日线成交佐证 {day:+d} · 周线成交佐证 {week:+d} · '
+                       f'综合买入分 {row["buy"]:.1f} · 有效覆盖 {row["coverage"]}/100。')
+            if abs(row['buy'] - (base + day + week)) >= .1:
+                st.caption('综合分按当前买入档位封顶。')
         st.dataframe([{
             '规则': rule['name'], '权重': rule['weight'],
             '买入分': rule['points'] if rule['side'] == 'buy' else 0 if rule['side'] != 'missing' else None,
+            '成交佐证调整': adjustments.get('day') if rule['name'] == '日线'
+                            else adjustments.get('week') if rule['name'] == '周线' else None,
             '出手分': rule['points'] if rule['side'] == 'sell' else 0 if rule['side'] != 'missing' else None,
             '依据': rule['evidence'],
         } for rule in row['rules']], hide_index=True)
@@ -408,6 +416,8 @@ def _market_board(key, platforms, mobile):
             st.caption(f'{EARLY_BUY_MIN} 分起企稳试单。日线偏强、周线企稳时最多 1 件，首笔限单品预算的 15%。')
             st.caption(f'{BUY_SCORE_MIN} 分起趋势试单，{BUY_STRONG} 分起为强信号。两档均需盘口达标，'
                        f'覆盖至少 {ACTION_COVERAGE_MIN} 分，领先至少 {ACTION_MARGIN_MIN} 分。')
+            st.caption('日线看近 24 小时成交，周线看近 7 天成交。确认放量上涨时每周期加 2 分，'
+                       '确认放量下跌时减 2 分，成交证据不足维持基础分。')
         elif board == 'sell':
             only_held = st.checkbox('只看榜内已登记的持仓', key='market_only_held')
             st.caption(f'出手分至少 {ACTION_SCORE_MIN}，已收盘的日线和周线均偏弱，按可交易的持仓件数计算计划。')

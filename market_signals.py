@@ -2,6 +2,7 @@ from statistics import median
 
 import pandas as pd
 
+from market_volume import buy_volume_points, early_volume_conflict
 from radar_core import flow_changes
 
 REFERENCE_PLATFORMS = ('BUFF', 'YOUPIN', 'C5')
@@ -19,6 +20,7 @@ MIN_STOCK = 5
 MAX_REFERENCE_DRIFT = 12
 ACTION_QUOTE_AGE = 1800
 BUY_SCORE_MIN = 60
+BUY_STRONG = 75
 EARLY_BUY_MIN = 42
 EARLY_BUY_MAX = 59.9
 EARLY_WEEK_MAX = 12
@@ -472,7 +474,23 @@ def early_entry_limit(technical, metric):
     return min(ceiling, 1.03 * day[-1]['c'], 1.12 * day[-1]['ma5'])
 
 
-def confirm(result, technical):
+def _combined_buy_score(result, base, now, *, early=False):
+    points = buy_volume_points(result.get('volume_check'), now, early=early)
+    maximum = EARLY_BUY_MAX if early else (100 if result['buy_raw'] >= BUY_STRONG else BUY_STRONG - .1)
+    result.update(buy_base=base, buy_volume_points=points)
+    return round(max(0., min(maximum, base + sum(points.values()))), 1)
+
+
+def with_volume_score(row, check, now):
+    result = dict(row, volume_check=check)
+    if (row.get('candidate') == 'buy' and row.get('technical') and row.get('rules')
+            and (check or row.get('buy_volume_points'))):
+        result['rules'] = [dict(rule) for rule in row['rules']]
+        confirm(result, row['technical'], now=now)
+    return result
+
+
+def confirm(result, technical, *, now=None):
     for period, (name, _) in TIMEFRAMES.items():
         rule = next(rule for rule in result['rules'] if rule['name'] == name)
         observed = technical[period]
@@ -487,11 +505,11 @@ def confirm(result, technical):
         week_rule.update(side='buy', points=early[0], evidence=early[1])
     coverage, buy, sell = _totals(result['rules'])
     result.update(coverage=coverage, buy=buy, buy_raw=buy, sell=sell, technical=technical, long=long,
-                  patterns=patterns, buy_stage=None)
+                  patterns=patterns, buy_stage=None, buy_base=buy, buy_volume_points={})
     if candidate is None:
         return result
     if early:
-        score = min(buy, EARLY_BUY_MAX)
+        score = _combined_buy_score(result, min(buy, EARLY_BUY_MAX), now, early=True)
         result.update(buy=score, buy_stage='early')
         metric = result['metrics']
         limit = early_entry_limit(technical, metric)
@@ -499,6 +517,8 @@ def confirm(result, technical):
             result.update(signal='wait', reason='周线有企稳迹象，高位回落风险仍需复核。')
         elif limit is None or metric['ask'] > limit:
             result.update(signal='wait', reason='周线有企稳迹象，当前在售价超过试单限价。等报价回到限价内。')
+        elif now is not None and early_volume_conflict(result.get('volume_check'), now):
+            result.update(signal='wait', reason='成交方向出现放量下跌，先观察日周线能否守住支撑。')
         elif not meets_action_score(candidate, coverage, score, sell, buy, 'early'):
             result.update(signal='wait', reason=f'周线有企稳迹象，试单需要 {EARLY_BUY_MIN} 分、'
                           f'覆盖至少 {ACTION_COVERAGE_MIN} 分、领先至少 {ACTION_MARGIN_MIN} 分。')
@@ -511,6 +531,9 @@ def confirm(result, technical):
     if (candidate == 'buy' and BUY_SCORE_MIN - BUY_MAX_ADJUSTMENT <= buy < BUY_SCORE_MIN
             and coverage >= ACTION_COVERAGE_MIN and all(technical[period]['side'] == 'buy' for period in TIMEFRAMES)):
         score = min(BUY_SCORE_MIN, round(min(buy + BUY_MAX_ADJUSTMENT, buy * 100 / coverage), 1))
+    if candidate == 'buy' and all(technical[period]['side'] == 'buy' for period in TIMEFRAMES):
+        score = _combined_buy_score(result, score, now)
+        result['buy'] = score
     if not all(technical[period]['side'] == candidate for period in TIMEFRAMES):
         result.update(signal='wait', reason='日线和周线未同时确认初筛方向。请查看各周期依据。')
     elif long is None:

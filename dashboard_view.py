@@ -201,8 +201,10 @@ def show_alerts(platforms):
     }
     for row in rows:
         current = bool(row.get('is_current'))
+        live_score = row.get('current_score')
+        score = live_score if current and live_score is not None else row['score']
         with st.container(border=True):
-            st.write(f'**{row["label"]} · {row["score"]:.1f} 分**')
+            st.write(f'**{row["label"]} · {score:.1f} 分**')
             st.caption(f'{platforms.get(row["platform"], row["platform"])} · 北京时间 {_time(row["created_at"])} · {status[row["state"]]}')
             if current:
                 st.write(f'观察入场价不超过 ¥{row["max_price"]}。扣费后留出 2% 的目标挂牌价 ¥{row["target"]}。')

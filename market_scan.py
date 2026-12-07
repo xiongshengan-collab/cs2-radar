@@ -18,8 +18,11 @@ from market_population import (
 )
 from market_signals import (
     ACTION_QUOTE_AGE, EARLY_BUY_MIN, TIMEFRAMES, assess, confirm, market_patterns, reclassify_risk, trend,
+    with_volume_score,
 )
-from market_volume import SALES_BATCH, SALES_SCHEMA, SALES_TTL, read_sales, refresh_sales, volume_check
+from market_volume import (
+    MAX_BUY_VOLUME_POINTS, SALES_BATCH, SALES_SCHEMA, SALES_TTL, read_sales, refresh_sales, volume_check,
+)
 from names_zh import WEARS, is_stattrak, non_stattrak_sql
 from radar_core import QUOTE_MAX_AGE, candles, db, history, quotes, save, snapshot_rows, write_snapshots
 from steam_mcp import MCPError, call, call_klines
@@ -167,13 +170,16 @@ def standings(run_id, signal, include_old=False, term='', min_buy=EARLY_BUY_MIN)
     if signal == 'patterns':
         filters.append('l.patterns>0')
     elif signal == 'watch':
-        filters.extend(("m.signal IN ('wait','review')", "json_extract(m.detail, '$.buy_setup')=1"))
+        filters.extend(("m.signal IN ('wait','review','buy')", "json_extract(m.detail, '$.buy_setup')=1"))
+    elif signal == 'buy':
+        filters.append("(m.signal='buy' OR (m.signal='wait' AND json_extract(m.detail, '$.candidate')='buy'))")
+        filters.append('m.buy>=?')
+        params.append(max(min_buy, EARLY_BUY_MIN) - MAX_BUY_VOLUME_POINTS)
+    elif signal == 'wait':
+        filters.append("m.signal IN ('wait','buy')")
     elif signal != 'all':
         filters.append('m.signal=?')
         params.append(signal)
-    if signal == 'buy':
-        filters.append('m.buy>=?')
-        params.append(max(min_buy, EARLY_BUY_MIN))
     if not include_old and signal != 'unpriced':
         filters.append('m.quote_at>=?')
         max_age = ACTION_QUOTE_AGE if signal in ('buy', 'sell', 'watch') else QUOTE_MAX_AGE
@@ -185,6 +191,7 @@ def standings(run_id, signal, include_old=False, term='', min_buy=EARLY_BUY_MIN)
         'buy': 'buy DESC', 'sell': 'sell DESC', 'risk': 'risks DESC',
         'watch': "m.signal='wait' DESC, json_extract(m.detail, '$.metrics.modeled_edge') DESC",
     }.get(signal, 'risks DESC, MAX(COALESCE(buy,0), COALESCE(sell,0)) DESC')
+    limit = '' if signal in ('buy', 'watch', 'wait') else 'LIMIT 100'
     with closing(_connect()) as connection:
         rows = connection.execute(
             f'SELECT m.run_id,m.item,m.label,m.detail,r.fee,p.copies,p.fetched_at,h.holders,'
@@ -194,20 +201,27 @@ def standings(run_id, signal, include_old=False, term='', min_buy=EARLY_BUY_MIN)
             f'LEFT JOIN market_holders h ON h.item=p.item AND h.fetched_at>=p.fetched_at '
             f'LEFT JOIN skinport_sales s ON s.item=m.item '
             f'JOIN market_runs r ON r.id=m.run_id WHERE {" AND ".join(filters)} '
-            f'ORDER BY {order}, m.quote_at DESC, m.item LIMIT 100', params,
+            f'ORDER BY {order}, m.quote_at DESC, m.item {limit}', params,
         ).fetchall()
-    return [dict(_review_with_volume(row, now),
+    records = [dict(_review_with_volume(row, now),
         item=row['item'], label=row['label'], round_id=row['run_id'], fee=row['fee'],
         population=row['copies'], population_at=row['fetched_at'], holders=row['holders'],
     ) for row in rows]
+    if signal in ('buy', 'watch', 'wait'):
+        states = {'wait', 'review'} if signal == 'watch' else {signal}
+        records = [row for row in records if row['signal'] in states]
+    if signal == 'buy':
+        records = [row for row in records if row['buy'] >= max(min_buy, EARLY_BUY_MIN)]
+        records.sort(key=lambda row: (-row['buy'], -(row['quote_at'] or 0), row['item']))
+    return records[:100]
 
 
 def _review_with_volume(row, now):
     detail = json.loads(row['detail'])
-    detail['volume_check'] = volume_check(
+    check = volume_check(
         detail.get('technical'), row['sales_at'], json.loads(row['sales_versions'] or '[]'), now,
     )
-    return detail
+    return with_volume_score(detail, check, now)
 
 
 def _refresh_priority_sales(platform):
@@ -815,7 +829,7 @@ def _commit_review(run_id, owner, item, result):
                 'UPDATE market_latest SET patterns=? WHERE run_id=? AND item=?',
                 (len(result.get('patterns', [])), run_id, item),
             )
-            if result['signal'] == 'buy':
+            if result['signal'] == 'buy' or result.get('candidate') == 'buy':
                 inputs = connection.execute(
                     """SELECT r.platform,r.fee,m.label,p.copies AS population,p.fetched_at AS population_at,
                               s.fetched_at AS sales_at,s.versions AS sales_versions
@@ -944,13 +958,15 @@ def _confirm_notification_quote(key, alert):
         return None
     if current['quote_at'] < alert['quote_at']:
         return None
-    row = dict(current, fee=alert['fee'], population=alert['population'], population_at=alert['population_at'])
-    plan = trade_plan(row, time.time()) if current['signal'] == 'buy' else None
-    if (not plan or not plan['ready'] or current['buy'] < BUY_STRONG
+    now = time.time()
+    scored = with_volume_score(current, current.get('volume_check'), now)
+    row = dict(scored, fee=alert['fee'], population=alert['population'], population_at=alert['population_at'])
+    plan = trade_plan(row, now)
+    if (not plan or not plan['ready'] or scored['buy'] < BUY_STRONG
             or current['metrics']['ask'] > float(alert['max_price'])):
         _update_checked_signal(alert, current)
         return False
-    return {'score': current['buy'], 'max_price': plan['price'], 'target': plan['target'], 'reason': current['reason']}
+    return {'score': scored['buy'], 'max_price': plan['price'], 'target': plan['target'], 'reason': scored['reason']}
 
 
 def _check_holding(key, platform, fee):
