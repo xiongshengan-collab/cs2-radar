@@ -75,8 +75,10 @@ class MarketViewTests(unittest.TestCase):
         run = {'id': 1, 'platform': 'YOUPIN', 'state': 'running', 'fee': .025, 'note': '',
                'last_quote': now, 'fresh': 3, 'reviews': 0}
         positions = {
-            ITEM: {'label': '登记买入饰品', 'quantity': 2, 'quantity_costed': 0, 'registered_quantity': 2},
-            steam: {'label': 'Steam 库存饰品', 'quantity': 3, 'quantity_costed': 0, 'registered_quantity': 0},
+            ITEM: {'label': '登记买入饰品', 'quantity': 2, 'quantity_costed': 0, 'registered_quantity': 2,
+                   'available_quantity': 2},
+            steam: {'label': 'Steam 库存饰品', 'quantity': 3, 'quantity_costed': 0, 'registered_quantity': 0,
+                    'steam_delivery': {'trade_ready': 3}},
         }
         results = {
             (ITEM, 'YOUPIN'): dict(candidate('sell', 55), quote_at=now, population=None),

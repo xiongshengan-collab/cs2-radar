@@ -6,6 +6,7 @@ from market_signals import (
 )
 from market_volume import early_volume_conflict, volume_blocks
 from radar_core import MAX_EFFECTIVE_SPREAD
+from trade_availability import TRADE_PROTECTION_DAYS, TRADE_PROTECTION_SECONDS, beijing_time
 
 SELL_STRONG = 70
 RETURN_FLOOR = Decimal('1.02')
@@ -83,13 +84,13 @@ def trade_plan(row, now, *, budget=None, holding=0, sellable=0, average_cost=Non
             return _blocked('在售价、参考买入上限、在售量或扣费买卖差额未同时满足入场条件。')
         if day[-1]['c'] < support:
             return _blocked(f'最近日线已收破前 10 个交易日的支撑 {support:,.2f} 元，等重新站稳再评估。')
-        return _buy_plan(row['buy'], fee, ask, ceiling, bid, support, resistance, budget, early=early)
+        return _buy_plan(row['buy'], fee, ask, ceiling, bid, support, resistance, budget, now=now, early=early)
 
     quantity = max(0, min(sellable, holding))
     return _sell_plan(row['sell'], fee, bid, resistance, holding, quantity, metric['demand'], average_cost)
 
 
-def _buy_plan(score, fee, ask, ceiling, bid, support, resistance, budget, *, early=False):
+def _buy_plan(score, fee, ask, ceiling, bid, support, resistance, budget, *, now, early=False):
     strong = not early and score >= BUY_STRONG
     cap = _cents(min(_decimal(ask), _decimal(ceiling)), ROUND_DOWN)
     if cap <= 0:
@@ -126,7 +127,10 @@ def _buy_plan(score, fee, ask, ceiling, bid, support, resistance, budget, *, ear
     if early:
         second = '等周线也达到偏强、日线仍偏强和盘口重新核验后，再重新评估仓位。'
     cancellation = '周线跌破企稳条件' if early else '周线失去偏强结构'
-    protection = '按波段计划持有。Steam 交易收到的 CS2 饰品有 7 天交易保护，以库存显示的可交易时间为准。'
+    unlock_at = now + TRADE_PROTECTION_SECONDS
+    protection = (f'按至少 {TRADE_PROTECTION_DAYS} 天锁仓安排资金。如果现在到账，预计最早 '
+                  f'{beijing_time(unlock_at)}（北京时间）可以转手，以 Steam 库存实际显示为准。'
+                  '锁仓期间以日线观察风险、周线复核趋势。解锁后用新盘口重算目标和仓位。')
     target_note = (f'目标价高于此前 10 根已收盘日线的最高价 ¥{resistance:,.2f}。'
                    if target > _decimal(resistance) else '')
     return {
@@ -134,15 +138,15 @@ def _buy_plan(score, fee, ask, ceiling, bid, support, resistance, budget, *, ear
         'summary': summary,
         'steps': [
             f'在所选平台核对每件挂单的外观、版本及含买方费用的价格。每件限价 ¥{cap:,.2f}。{first}',
-            second,
+            second + (' 追加的每批都从各自到账时间重新计时。' if not early else ''),
             f'按当前卖出费率估算，保本挂牌 ¥{break_even:,.2f}，要覆盖成本并留出 2% 净空间，'
-            f'挂牌至少 ¥{target:,.2f}。{target_note}到价后仍要核对可成交的求购。{protection}',
+            f'挂牌至少 ¥{target:,.2f}。{target_note}交割前核对可交付件数和届时求购。{protection}',
             f'实际价格超过限价、日线收盘跌破 ¥{support:,.2f} 或{cancellation}时，'
             '撤掉未成交买单。已经持有的部分等可交易并重新核对出手盘口。',
         ],
         'quantity': count, 'price': cap, 'target': target, 'support': support, 'ready': count > 0,
         'net_bid': net_bid, 'exit_gap': cap - net_bid,
-        'resistance': resistance,
+        'resistance': resistance, 'estimated_unlock_at': unlock_at,
         'support_return': _decimal(support) * (1 - fee) / cap - 1,
         'resistance_return': _decimal(resistance) * (1 - fee) / cap - 1,
     }
@@ -181,7 +185,8 @@ def _sell_plan(score, fee, bid, resistance, holding, sellable, demand, average_c
             f'剩余仓位等下一个日线收盘复核。周线转强或日线重新收在前 10 日高点 ¥{resistance:,.2f} 之上时，'
             '取消剩余出手计划并复核方向。若弱势持续，用新盘口重算下一笔。',
             f'当下按减仓处理。以后只有在日周线重新通过买入条件、能以至多 ¥{rebuy:,.2f} 含费用回补时，'
-            '才考虑用已卖出的老仓做 T。这一回补价按约 2% 净价差计算。',
+            f'才考虑用可交易的老仓做 T。回补的新批次到账后重新计算 {TRADE_PROTECTION_DAYS} 天，'
+            '回补价按约 2% 净价差计算。',
         ],
         'quantity': count, 'price': price, 'rebuy': rebuy, 'ready': count > 0,
     }

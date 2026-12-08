@@ -7,6 +7,7 @@ from streamlit.testing.v1 import AppTest
 
 from market_signals import assess
 from radar_core import quotes
+from trade_availability import TRADE_PROTECTION_SECONDS
 from trade_plan import trade_plan
 
 
@@ -70,6 +71,25 @@ class DecisionQualityTests(unittest.TestCase):
         self.assertEqual(plan['net_bid'], Decimal('95.55'))
         self.assertEqual(plan['exit_gap'], Decimal('4.45'))
         self.assertIn('最高价 ¥102.00', plan['steps'][2])
+        self.assertEqual(plan['estimated_unlock_at'], row['quote_at'] + TRADE_PROTECTION_SECONDS)
+
+    def test_sell_card_shows_locked_risk_and_limits_mixed_stock_to_deliverable_units(self):
+        row = decision('sell', 70)
+        for free in (0, 3):
+            position = {'quantity': 8, 'quantity_costed': 0, 'available_quantity': free,
+                        'locked_quantity': 8 - free, 'next_unlock_at': row['quote_at'] + TRADE_PROTECTION_SECONDS}
+            app = AppTest.from_string(
+                'from trade_plan_view import show_trade_plan\n'
+                f'show_trade_plan({row!r}, {position!r}, "delivery_test", platform="YOUPIN")'
+            ).run()
+            self.assertFalse(app.exception)
+            self.assertTrue(any('最早预计解锁' in block.value for block in app.caption))
+            if free:
+                self.assertEqual((app.number_input[0].max, app.number_input[0].value), (3, 3))
+                self.assertTrue(any('首批最多 2 件' in block.value for block in app.markdown))
+            else:
+                self.assertFalse(app.number_input)
+                self.assertTrue(any('锁仓风险' in block.value for block in app.markdown))
 
     def test_exit_quantity_respects_whole_book_and_crossed_quotes_block(self):
         row = decision('sell', 70)

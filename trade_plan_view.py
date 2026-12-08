@@ -4,6 +4,7 @@ import streamlit as st
 
 from decision_summary import decision_evidence
 from market_signals import SIGNALS
+from trade_availability import EXIT_LABELS, delivery_status, delivery_text, exit_state
 from trade_plan import trade_plan
 
 
@@ -13,12 +14,18 @@ def position_average(position):
     return None
 
 
-def show_trade_plan(row, position, namespace, *, judgment=None):
+def show_trade_plan(row, position, namespace, *, judgment=None, platform=None):
     now = time.time()
     held = position['quantity'] if position else 0
     average = position_average(position)
     plan = trade_plan(row, now, holding=held, average_cost=average) if row['signal'] != 'sell' or held else None
     title = (plan['title'] if plan else judgment or ('市场偏弱' if row['signal'] == 'sell' else SIGNALS[row['signal']]))
+    delivery = delivery_status(position, platform or row.get('platform'), now) if held else None
+    blocked_exit = None
+    if delivery and plan and plan['steps'] and row['signal'] == 'sell':
+        state = exit_state(delivery, row['quote_at'])
+        if state != 'ready':
+            blocked_exit = title = EXIT_LABELS[state]
     score = ' · '.join(f'{label} {row[key]:.1f} 分' for key, label in (('buy', '买入'), ('sell', '出手'))
                        if row.get(key) is not None)
     coverage = row.get('coverage')
@@ -28,6 +35,10 @@ def show_trade_plan(row, position, namespace, *, judgment=None):
             st.caption(f'{score} · 数据覆盖 {coverage}/100')
         if plan and not plan['steps']:
             st.warning(plan['summary'])
+        if delivery:
+            st.caption(delivery_text(delivery, now))
+        if blocked_exit:
+            st.warning('当前行情转弱。确认可交付后，按解锁后的新报价重新评估出手。')
         for evidence in decision_evidence(row):
             st.write(evidence)
         net = (row.get('metrics') or {}).get('net_bid')
@@ -35,7 +46,7 @@ def show_trade_plan(row, position, namespace, *, judgment=None):
             diff = net - average
             pnl = f'{diff:+,.2f} 元' if average == 0 else f'{diff:+,.2f} 元（{diff / average:+.1%}）'
             st.caption(f'按登记成本 ¥{average:,.2f} 估算，当前求购扣费后每件盈亏 {pnl}。')
-        if plan is None or not plan['steps']:
+        if plan is None or not plan['steps'] or blocked_exit:
             return
         if row['signal'] == 'buy':
             entered = st.number_input(
@@ -44,10 +55,11 @@ def show_trade_plan(row, position, namespace, *, judgment=None):
                 key=f'{namespace}_budget', help='填写扣除已有及待成交资金后，愿意为这款预留的预算。输入 0 表示暂时没有可用资金。',
             )
             plan = trade_plan(row, now, budget=entered)
-        elif held:
+        elif delivery:
+            maximum = delivery['available']
             sellable = st.number_input(
-                '已确认现在可交易的件数', min_value=0, max_value=held, step=1,
-                key=f'{namespace}_sellable_{held}', help='以 Steam 库存限制与所选平台可交付件数为准。',
+                '本次可实际交付件数', min_value=0, max_value=maximum, value=maximum, step=1,
+                key=f'{namespace}_sellable_{maximum}', help='上限按已核验的可交付库存计算，请扣除已挂单或待交付的件数。',
             )
             plan = trade_plan(row, now, holding=held, sellable=sellable, average_cost=average)
         st.write(f'**{plan["summary"]}**')

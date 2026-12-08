@@ -34,6 +34,7 @@ from steam_open import (
 )
 from steam_watch import monitored_positions, next_position, sync_steam
 from public_inventory import InventoryError
+from trade_availability import delivery_status, exit_state
 from trade_plan import trade_plan
 
 LEASE_SECONDS = 180
@@ -347,13 +348,16 @@ def latest_result(platform, item):
     return position_results([item]).get((item, platform))
 
 
-def current_sell_signals(results, now):
-    signals = {}
+def current_sell_signals(results, now, *, positions=None):
+    signals, ranks = {}, {}
     for (item, platform), result in results.items():
         if result['signal'] != 'sell' or not trade_plan(result, now)['steps']:
             continue
-        prior = signals.get(item)
-        if prior is None or (result['sell'], result['quote_at']) > (prior[1]['sell'], prior[1]['quote_at']):
+        position = positions.get(item) if positions is not None else None
+        ready = position and exit_state(delivery_status(position, platform, now), result['quote_at']) == 'ready'
+        rank = (bool(ready), result['sell'], result['quote_at'])
+        if item not in ranks or rank > ranks[item]:
+            ranks[item] = rank
             signals[item] = (platform, result)
     return signals
 

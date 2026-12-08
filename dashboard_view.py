@@ -17,6 +17,7 @@ from market_signals import ACTION_QUOTE_AGE
 from names_zh import zh
 from public_inventory import InventoryError, read_inventory
 from steam_watch import monitored_positions
+from trade_availability import EXIT_LABELS, delivery_status, exit_state
 from trade_plan import trade_plan
 
 STYLE = """
@@ -199,18 +200,22 @@ def show_alerts(platforms):
     status = {
         'pending': '等待推送' if configured else '已记录', 'sent': '微信推送服务已接收', 'sending': '已提交发送',
         'expired': '推送窗口已过', 'failed': '推送失败', 'uncertain': '推送结果待确认', 'app': '已记录',
-        'changed': '最新盘口未通过复核',
+        'changed': '最新盘口未通过复核', 'locked': '当时锁定或受限',
+        'verify': '当时待核验交付状态', 'refresh': '当时待刷新解锁后报价',
     }
     for row in visible:
         buy = row['side'] == 'buy'
-        result = reviews.get((row['item'], row['platform']))
+        item, platform_code = row['item'], row['platform']
+        result = reviews.get((item, platform_code))
+        blocked = row['state'] in ('locked', 'verify', 'refresh')
         current = bool(row.get('is_current')) if buy else bool(
-            result and result['signal'] == 'sell' and result['quote_at'] == row['quote_at']
+            not blocked and result and result['signal'] == 'sell' and result['quote_at'] == row['quote_at']
+            and exit_state(delivery_status(positions[item], platform_code, now), result['quote_at']) == 'ready'
             and result['sell'] == row['score'] and trade_plan(result, now)['steps'])
         live_score = row.get('current_score')
         score = f'{live_score:.1f} 分' if live_score is not None else f'{row["score"]:.1f} {"基础分" if buy else "分"}'
-        signal = '买入' if buy else '持仓出手'
-        validity = '当前有效' if current else '历史信号 · 下单前重新复核'
+        signal = '买入' if buy else EXIT_LABELS[row['state']] if blocked else '持仓出手'
+        validity = '当前有效' if current else '行情风险记录' if blocked else '历史信号 · 下单前重新复核'
         with st.container(border=True):
             st.write(f'**{signal} · {row["label"]} · {score}**')
             platform = platforms.get(row['platform'], row['platform'])

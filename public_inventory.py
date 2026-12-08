@@ -1,6 +1,7 @@
 import re
 import time
-from collections import Counter
+from collections import Counter, defaultdict
+from datetime import datetime, timezone
 from urllib.parse import urlparse
 
 import httpx
@@ -8,6 +9,14 @@ import httpx
 STEAM = 'https://steamcommunity.com'
 STEAM_ID_MIN = 76561197960265728
 MAX_PAGES = 4
+DELIVERY_FIELDS = ('trade_ready', 'trade_blocked', 'market_ready', 'market_blocked',
+                   'trade_unlock_at', 'market_unlock_at')
+STEAM_UNLOCK = re.compile(
+    r'(Tradable/Marketable|Tradable|Marketable) After:? ([A-Za-z]{3} \d{1,2}, \d{4} \(\d{1,2}:\d{2}:\d{2}\)) (?:GMT|UTC)',
+    re.IGNORECASE,
+)
+UNLOCK_CHANNELS = {'tradable': ('trade',), 'marketable': ('market',),
+                   'tradable/marketable': ('trade', 'market')}
 
 
 class InventoryError(Exception):
@@ -89,6 +98,34 @@ def _descriptor(row):
     return str(row.get('classid', '')), str(row.get('instanceid', '0'))
 
 
+def _delivery_details(description, now):
+    deadlines = {}
+    for entry in description.get('owner_descriptions') or []:
+        value = entry.get('value') if isinstance(entry, dict) else None
+        match = STEAM_UNLOCK.fullmatch(value.strip()) if isinstance(value, str) else None
+        if match is None:
+            continue
+        scope, date = match.groups()
+        try:
+            at = int(datetime.strptime(date, '%b %d, %Y (%H:%M:%S)').replace(tzinfo=timezone.utc).timestamp())
+        except (ValueError, OSError, OverflowError):
+            continue
+        for channel in UNLOCK_CHANNELS[scope.casefold()]:
+            deadlines[channel] = max(deadlines.get(channel, 0), at)
+    details = {}
+    for channel, field in (('trade', 'tradable'), ('market', 'marketable')):
+        flag = description.get(field)
+        deadline = deadlines.get(channel)
+        if deadline is not None and deadline > now:
+            details[f'{channel}_blocked'] = True
+            details[f'{channel}_unlock_at'] = deadline
+        elif flag in (1, '1'):
+            details[f'{channel}_ready'] = True
+        elif flag in (0, '0'):
+            details[f'{channel}_blocked'] = True
+    return details
+
+
 def read_inventory(reference, *, api=None):
     kind, name = _profile(reference)
     if api is None:
@@ -100,6 +137,8 @@ def read_inventory(reference, *, api=None):
 def _read_inventory(api, kind, name):
     steam_id = _resolve(api, kind, name)
     counts, labels, assets_seen, cursors = Counter(), {}, set(), set()
+    delivery = defaultdict(dict)
+    now = time.time()
     cursor = ''
     unreadable = 0
     warning = ''
@@ -113,7 +152,7 @@ def _read_inventory(api, kind, name):
                 raise
             warning = str(exc)
             break
-        labels.update((_descriptor(row), row['market_hash_name']) for row in descriptions
+        labels.update((_descriptor(row), (row['market_hash_name'], _delivery_details(row, now))) for row in descriptions
                       if isinstance(row, dict) and isinstance(row.get('market_hash_name'), str)
                       and row['market_hash_name'])
         for asset in assets:
@@ -127,10 +166,18 @@ def _read_inventory(api, kind, name):
                 unreadable += 1
                 continue
             assets_seen.add(asset_id)
-            label = labels.get(_descriptor(asset))
+            described = labels.get(_descriptor(asset))
             amount = str(asset.get('amount', ''))
-            if label and re.fullmatch(r'[1-9][0-9]{0,11}', amount):
-                counts[label] += int(amount)
+            if described and re.fullmatch(r'[1-9][0-9]{0,11}', amount):
+                label, details = described
+                quantity = int(amount)
+                counts[label] += quantity
+                for name, value in details.items():
+                    status = delivery[label]
+                    if name.endswith('_at'):
+                        status[name] = min(status.get(name, value), value)
+                    else:
+                        status[name] = status.get(name, 0) + quantity
             else:
                 unreadable += 1
         if not following:
@@ -146,5 +193,5 @@ def _read_inventory(api, kind, name):
     )
     return {
         'steam_id': steam_id, 'counts': dict(counts.most_common()), 'total': len(assets_seen),
-        'complete': complete, 'warning': warning, 'read_at': int(time.time()),
+        'complete': complete, 'warning': warning, 'read_at': int(time.time()), 'delivery': dict(delivery),
     }

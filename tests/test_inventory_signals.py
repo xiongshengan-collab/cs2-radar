@@ -49,7 +49,8 @@ class InventorySignalTests(unittest.TestCase):
         stale = 'AWP | Test Wear (Minimal Wear)'
         unowned = 'Glock-18 | Test Wear (Factory New)'
         configure_profile('76561198012345678')
-        snapshot = {'counts': {stale: 4, ITEM: 2}, 'read_at': self.now, 'complete': True, 'warning': ''}
+        snapshot = {'counts': {stale: 4, ITEM: 2}, 'read_at': self.now, 'complete': True, 'warning': '',
+                    'delivery': {ITEM: {'trade_ready': 2}, stale: {'trade_ready': 4}}}
         with patch('steam_watch.read_inventory', return_value=snapshot):
             self.assertTrue(sync_steam(force=True, now=self.now))
         record_purchase(ITEM, ITEM, 'YOUPIN', 1)

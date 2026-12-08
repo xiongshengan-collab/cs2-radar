@@ -26,6 +26,7 @@ from names_zh import WEARS, norm
 from radar_core import QUOTE_MAX_AGE
 from steam_mcp import MCPError
 from steam_watch import monitored_positions
+from trade_availability import EXIT_LABELS, beijing_time, delivery_status, delivery_text, exit_state
 from trade_plan import BUY_STRONG, trade_plan
 from trade_plan_view import show_trade_plan
 
@@ -283,7 +284,7 @@ def _reason_card(row, current_run, key, position):
         _raw_review(row)
     with summary:
         show_trade_plan(row, position, f'market_plan_{current_run["platform"]}_{row["item"]}',
-                        judgment=_judgment(row, now, holding=bool(position)))
+                        judgment=_judgment(row, now, holding=bool(position)), platform=current_run['platform'])
 
 
 def _raw_review(row):
@@ -369,13 +370,14 @@ def _open_table_item(view_key, widget_key):
     _set_detail(view_key, st.session_state[widget_key])
 
 
-def _candidate_cards(rows, now, view_key, positions):
+def _candidate_cards(rows, now, view_key, positions, platform):
     for index in range(0, len(rows), 2):
         columns = st.columns(2, gap='small')
         for column, row in zip(columns, rows[index:index + 2]):
             side = row['signal']
             position = positions.get(row['item'])
             held = position['quantity'] if position else 0
+            delivery = delivery_status(position, platform, now) if position else None
             plan = trade_plan(row, now, holding=held) if side != 'sell' or held else None
             judgment = _judgment(row, now, holding=bool(held))
             title = plan['title'] if plan else judgment
@@ -390,15 +392,22 @@ def _candidate_cards(rows, now, view_key, positions):
                     f'<strong>{escape(row["label"])}</strong><span>{escape(badge)}</span></div>',
                     unsafe_allow_html=True,
                 )
-                action = f'{title} · {plan["summary"]}' if plan else judgment
+                state = exit_state(delivery, row['quote_at']) if side == 'sell' and delivery and plan['steps'] else None
+                if state and state != 'ready':
+                    action = EXIT_LABELS[state]
+                else:
+                    action = f'{title} · {plan["summary"]}' if plan else judgment
                 st.write(f'**{action}**')
                 st.caption(' '.join(decision_evidence(row, compact=True)))
+                if plan and plan.get('estimated_unlock_at'):
+                    st.caption(f'若现在到账，预计最早 {beijing_time(plan["estimated_unlock_at"])} 解锁（北京时间）。')
                 if not plan and judgment == '折价观察' and metric.get('buy_ceiling') is not None:
                     st.caption(f'参考限价 ¥{metric["buy_ceiling"]:,.2f}')
                 st.caption(f'在售 {ask} · 求购 {bid} · 报价 {_local_time(row["quote_at"])}')
                 if held:
                     source = '登记买入 · 重点跟踪' if position['registered_quantity'] else 'Steam 库存'
                     st.caption(f'持有 {held:,} 件 · {source}')
+                    st.caption(delivery_text(delivery, now))
                 st.button(
                     '查看综合判断',
                     key=f'{view_key}_open_{row["item"]}', on_click=_set_detail, args=(view_key, row['item']),
@@ -441,7 +450,7 @@ def _scan_action(key, platform, run, fee):
             st.warning(str(exc))
 
 
-def _comparison_table(rows, now, view_key, positions):
+def _comparison_table(rows, now, view_key, positions, platform):
     choices = {row['item']: row for row in rows}
     widget_key = f'{view_key}_select'
     st.selectbox(
@@ -450,18 +459,23 @@ def _comparison_table(rows, now, view_key, positions):
         key=widget_key, on_change=_open_table_item, args=(view_key, widget_key),
     )
     cutoff = now - QUOTE_MAX_AGE
-    st.dataframe([{
-        '饰品': row['label'], '外观': row['wear'], '判断': _judgment(row, now, holding=row['item'] in positions),
-        '报价有效期': (
-            '有效' if row['quote_at'] >= cutoff else '已过期'
-        ) if row['quote_at'] is not None else '报价不足',
-        '买入分': row['buy'], '出手分': row['sell'], '覆盖分 / 100': row['coverage'],
-        '综合依据': ' '.join(decision_evidence(row, compact=True)),
-        '存世量': row['population'],
-        '在售价': row['metrics'].get('ask'), '接口在售量': row['metrics'].get('raw_supply'),
-        '近价求购参考量': row['metrics'].get('demand'),
-        '报价时间': _local_time(row['metrics'].get('source_time')),
-    } for row in rows], hide_index=True)
+    output = []
+    for row in rows:
+        position = positions.get(row['item'])
+        judgment = _judgment(row, now, holding=bool(position))
+        if position and judgment == SIGNALS['sell']:
+            judgment = EXIT_LABELS[exit_state(delivery_status(position, platform, now), row['quote_at'])]
+        output.append({
+            '饰品': row['label'], '外观': row['wear'], '判断': judgment,
+            '报价有效期': ('有效' if row['quote_at'] >= cutoff else '已过期') if row['quote_at'] is not None else '报价不足',
+            '买入分': row['buy'], '出手分': row['sell'], '覆盖分 / 100': row['coverage'],
+            '综合依据': ' '.join(decision_evidence(row, compact=True)),
+            '存世量': row['population'],
+            '在售价': row['metrics'].get('ask'), '接口在售量': row['metrics'].get('raw_supply'),
+            '近价求购参考量': row['metrics'].get('demand'),
+            '报价时间': _local_time(row['metrics'].get('source_time')),
+        })
+    st.dataframe(output, hide_index=True)
 
 
 def _market_board(key, platforms, mobile):
@@ -505,14 +519,17 @@ def _market_board(key, platforms, mobile):
     now = time.time()
     positions = monitored_positions(now)
     reviews = {pair: result for pair, result in position_results(positions).items() if pair[1] == platform}
-    held_signals = current_sell_signals(reviews, now)
+    sell_directions = current_sell_signals(reviews, now)
+    deliveries = {item: delivery_status(position, platform, now) for item, position in positions.items()}
+    exit_states = {item: exit_state(deliveries[item], result['quote_at'])
+                   for item, (_, result) in sell_directions.items()}
     held_rows = {
         item: dict(result, item=item, label=positions[item]['label'], round_id=run['id'],
                    wear=result.get('wear') or WEARS.get(item.rpartition(' (')[2].removesuffix(')'), '无磨损分级'))
         for (item, _), result in reviews.items()
     }
-    held_order = sorted(held_signals, key=lambda item: (
-        not positions[item]['registered_quantity'], -held_signals[item][1]['sell'], item
+    held_order = sorted((item for item, state in exit_states.items() if state == 'ready'), key=lambda item: (
+        not positions[item]['registered_quantity'], -sell_directions[item][1]['sell'], item
     ))
     candidates = {}
     board_names = {}
@@ -563,17 +580,28 @@ def _market_board(key, platforms, mobile):
     if board == 'sell':
         priority = {item: position for item, position in positions.items() if position['registered_quantity']}
         st.caption(f'当前跟踪 {len(positions):,} 款持仓，其中登记买入重点跟踪 {len(priority):,} 款。')
+        waiting = [item for item, state in exit_states.items() if state != 'ready']
+        if waiting:
+            with st.expander('锁仓和待核验的持仓风险', expanded=not candidates['sell']):
+                st.dataframe([{
+                    '饰品': positions[item]['label'], '出手状态': EXIT_LABELS[exit_states[item]],
+                    '出手分': held_rows[item]['sell'], '交易状态 / CD': delivery_text(deliveries[item], now),
+                } for item in waiting], hide_index=True)
+                risk = st.selectbox('查看哪件持仓的风险依据', waiting, index=None, format_func=lambda item: positions[item]['label'])
+                if risk is not None:
+                    st.button('查看风险依据', on_click=_set_detail, args=(detail_key, risk))
         if priority:
             tracked = []
             for item, position in priority.items():
                 quoted_at = held_rows.get(item, {}).get('quote_at')
                 status = '等待有效报价'
-                if item in held_signals:
-                    status = '出手信号'
+                if item in exit_states:
+                    status = EXIT_LABELS[exit_states[item]]
                 elif quoted_at is not None and -300 <= now - quoted_at <= ACTION_QUOTE_AGE:
                     status = '未达出手条件'
                 tracked.append({
                     '饰品': position['label'], '登记持有': position['registered_quantity'], '出手状态': status,
+                    '交易状态 / CD': delivery_text(deliveries[item], now),
                     '最近报价（北京时间）': _local_time(quoted_at),
                 })
             with st.expander('重点跟踪的买入', expanded=not candidates['sell']):
@@ -635,7 +663,7 @@ def _market_board(key, platforms, mobile):
                 previews += [row for row in candidates['watch'] if row['item'] not in previewed][:1]
                 if previews:
                     st.caption('本轮其他结果')
-                    _candidate_cards(previews, now, detail_key, positions)
+                    _candidate_cards(previews, now, detail_key, positions, platform)
                 else:
                     st.button('查看全部结果', key=f'{detail_key}_all',
                               on_click=_open_all_results, args=(platform,))
@@ -647,9 +675,9 @@ def _market_board(key, platforms, mobile):
         pages = (len(rows) + page_size - 1) // page_size
         page = st.selectbox('结果页', range(1, pages + 1),
                             format_func=lambda p: f'第 {p} / {pages} 页') if pages > 1 else 1
-        _candidate_cards(rows[(page - 1) * page_size:page * page_size], now, detail_key, positions)
+        _candidate_cards(rows[(page - 1) * page_size:page * page_size], now, detail_key, positions, platform)
     else:
-        _comparison_table(rows, now, detail_key, positions)
+        _comparison_table(rows, now, detail_key, positions, platform)
 
 
 def _open_all_results(platform):

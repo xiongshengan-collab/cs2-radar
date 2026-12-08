@@ -19,12 +19,14 @@ from market_volume import SALES_SCHEMA, early_volume_conflict, volume_blocks, vo
 from names_zh import is_stattrak, non_stattrak_sql
 from radar_core import db
 from steam_watch import monitored_positions
+from trade_availability import EXIT_LABELS, TRADE_PROTECTION_SECONDS, beijing_time, delivery_status, delivery_text, exit_state
 from trade_plan import trade_plan
 
 COOLDOWN = 12 * 3600
 PUSH_DAILY_LIMIT = 5
 RECHECK_INTERVAL = 120
 BUY_PUSH_STATES = "('sent','sending','failed','uncertain')"
+BLOCKED_EXIT_STATES = "('locked','verify','refresh')"
 
 # The push provider places its credential in the request path.
 logging.getLogger('httpx').setLevel(logging.WARNING)
@@ -118,7 +120,8 @@ def record_buy_alert(connection, row, now):
         if not cooling_down:
             connection.execute("UPDATE market_alerts SET state='pending' WHERE id=?", (recorded[0],))
         return False
-    score_text = f'触发时综合买入分 {scored["buy"]:.1f}。'
+    score_text = (f'触发时综合买入分 {scored["buy"]:.1f}。若在记录时到账，'
+                  f'预计最早 {beijing_time(plan["estimated_unlock_at"])}（北京时间）可以转手。')
     reason = '\n\n'.join((score_text, *decision_evidence(scored)))
     connection.execute(
         """INSERT INTO market_alerts(platform,item,label,score,quote_at,created_at,max_price,target,reason,state)
@@ -243,18 +246,23 @@ def notify_exit(row, now, *, api=None, push=True):
     if position is None:
         return False
     label, quantity = position['label'], position['quantity']
-    plan = trade_plan(row, now, holding=quantity)
+    delivery = delivery_status(position, row['platform'], now)
+    availability = exit_state(delivery, row['quote_at'])
+    sellable = delivery['available'] if availability == 'ready' else 0
+    plan = trade_plan(row, now, holding=quantity, sellable=sellable)
     if not plan['steps']:
         return False
     metric = row['metrics']
-    reason = '\n\n'.join(decision_evidence(row))
-    key = push_key() if push else ''
+    detail = f'{EXIT_LABELS[availability]}。{delivery_text(delivery, now)}。'
+    reason = '\n\n'.join((detail, *decision_evidence(row)))
+    key = push_key() if push and sellable else ''
     with closing(_db()) as connection, connection:
         connection.execute('BEGIN IMMEDIATE')
         recorded = connection.execute(
-            '''SELECT id,state,created_at FROM market_exit_alerts WHERE platform=? AND item=? AND quote_at=?
-               AND score=? AND quantity=? ORDER BY id DESC LIMIT 1''',
-            (row['platform'], row['item'], row['quote_at'], row['sell'], quantity),
+            f'''SELECT id,state,created_at FROM market_exit_alerts WHERE platform=? AND item=? AND quote_at=?
+                AND score=? AND quantity=? AND (state=? OR (?='ready' AND state NOT IN {BLOCKED_EXIT_STATES}))
+                ORDER BY id DESC LIMIT 1''',
+            (row['platform'], row['item'], row['quote_at'], row['sell'], quantity, availability, availability),
         ).fetchone()
         cooling_down = key and connection.execute(
             '''SELECT 1 FROM market_exit_alerts WHERE platform=? AND item=? AND created_at>=?
@@ -263,11 +271,12 @@ def notify_exit(row, now, *, api=None, push=True):
         ).fetchone()
         send = bool(key) and not cooling_down and _attempts_today(connection, now) < PUSH_DAILY_LIMIT
         if recorded is None:
+            state = ('sending' if send else 'app') if sellable else availability
             alert_id = connection.execute(
                 '''INSERT INTO market_exit_alerts(platform,item,label,score,quantity,quote_at,created_at,price,net,reason,state,push_attempt_at)
                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?)''',
                 (row['platform'], row['item'], label, row['sell'], quantity, row['quote_at'], int(now),
-                 str(plan['price']), f'{metric["net_bid"]:.2f}', reason, 'sending' if send else 'app', int(now) if send else None),
+                 str(plan['price']), f'{metric["net_bid"]:.2f}', reason, state, int(now) if send else None),
             ).lastrowid
         else:
             if not send or recorded['state'] != 'app':
@@ -283,6 +292,7 @@ def notify_exit(row, now, *, api=None, push=True):
         message = (f'{label} · {row["item"]}\n\n记录时间 {signal_time(recorded_at)}（北京时间）。'
                    f'平台 {row["platform"]}，核对持有 {quantity} 件。'
                    f'{source}'
+                   f'当前可交付 {sellable} 件，首批参考 {plan["quantity"]} 件。'
                    f'参考求购 ¥{plan["price"]}，扣费后约 ¥{metric["net_bid"]:.2f} / 件。'
                    f'请先核对当前可交付的件数，再在「我的库存」查看分批计划。\n\n{reason}')
         state = send_wechat(title, message, key=key, api=api)
@@ -358,6 +368,7 @@ def deliver_next(now=None, *, api=None, recheck):
     title = f'CS2 买入提醒 {details["score"]:.1f} 分'
     message = (f'{alert["label"]}\n\n{alert["item"]}\n\n'
                f'记录时间 {signal_time(alert["created_at"])}（北京时间）。'
+               f'若现在到账，预计最早 {beijing_time(checked_at + TRADE_PROTECTION_SECONDS)}（北京时间）可以转手。'
                f'复核后的每件限价 ¥{details["max_price"]}，扣费目标挂牌 ¥{details["target"]}。'
                f'先看雷达里的最新盘口与预算，首笔以 1 件试单做复核。\n\n{details["reason"]}')
     state = send_wechat(title, message, key=key, api=api)

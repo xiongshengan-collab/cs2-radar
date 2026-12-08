@@ -4,6 +4,7 @@ import tempfile
 import time
 import unittest
 from contextlib import closing
+from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 from unittest.mock import patch
@@ -139,3 +140,25 @@ class SourceTests(unittest.TestCase):
             ) as api:
                 with self.assertRaises(InventoryError):
                     read_inventory(STEAM_ID, api=api)
+
+    def test_public_inventory_distinguishes_transfer_listing_and_absolute_unlock(self):
+        unlock_at = NOW + 86400
+        absolute = datetime.fromtimestamp(unlock_at, timezone.utc).strftime('%b %d, %Y (%H:%M:%S) GMT')
+        assets = [{'assetid': str(i), 'classid': str(i), 'amount': str(i)} for i in (1, 2, 3)]
+        descriptions = [
+            {'classid': '1', 'market_hash_name': ITEM, 'tradable': 0, 'marketable': 1,
+             'owner_descriptions': [{'value': f'Tradable After {absolute}'}]},
+            {'classid': '2', 'market_hash_name': ITEM, 'tradable': 1, 'marketable': 0,
+             'owner_descriptions': [{'value': 'Marketable After 28 Jun @ 12:00am'}]},
+            {'classid': '3', 'market_hash_name': ITEM, 'market_tradable_restriction': 7},
+        ]
+        body = {'success': 1, 'total_inventory_count': 3, 'assets': assets, 'descriptions': descriptions}
+        with httpx.Client(base_url='https://steamcommunity.com', transport=httpx.MockTransport(
+            lambda _: httpx.Response(200, json=body),
+        )) as api:
+            result = read_inventory(STEAM_ID, api=api)
+        self.assertEqual(result['counts'][ITEM], 6)
+        self.assertEqual(result['delivery'][ITEM], {
+            'trade_blocked': 1, 'trade_unlock_at': unlock_at, 'market_ready': 1,
+            'trade_ready': 2, 'market_blocked': 2,
+        })

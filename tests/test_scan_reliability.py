@@ -95,7 +95,7 @@ class AlertReliabilityTests(unittest.TestCase):
         with self.connection:
             self.assertTrue(alerts.record_buy_alert(self.connection, buy, buy_at))
         with patch('inventory.time.time', return_value=buy_at - 600):
-            record_purchase(ITEM, '隔夜测试饰品', 'YOUPIN', 1)
+            record_purchase(ITEM, '隔夜测试饰品', 'YOUPIN', 1, delivery_mode='ready')
         self.assertTrue(alerts.notify_exit(sell, sell_at, push=False))
         self.assertFalse(alerts.notify_exit(sell, sell_at + 30, push=False))
         self.assertEqual([row['side'] for row in alerts.signal_history(since=self.now - 86400)], ['sell', 'buy'])
@@ -114,7 +114,8 @@ class AlertReliabilityTests(unittest.TestCase):
         self.assertTrue(any('参考求购 ¥96.00' in block.value for block in app.markdown))
 
     def test_sell_observations_are_saved_during_push_cooldown(self):
-        record_purchase(ITEM, '出手测试饰品', 'YOUPIN', 2)
+        with patch('inventory.time.time', return_value=self.now - 60):
+            record_purchase(ITEM, '出手测试饰品', 'YOUPIN', 2, delivery_mode='ready')
         first = dict(candidate('sell', 70), quote_at=self.now - 30)
         first['metrics']['net_bid'] = 93.60
         provider = Mock()
@@ -129,7 +130,8 @@ class AlertReliabilityTests(unittest.TestCase):
                          [(self.now + 60, 'app'), (self.now - 20, 'sent')])
 
     def test_regular_market_review_can_notify_a_currently_held_exact_item(self):
-        record_purchase(ITEM, '出手测试饰品', 'YOUPIN', 2)
+        with patch('inventory.time.time', return_value=self.now - 60):
+            record_purchase(ITEM, '出手测试饰品', 'YOUPIN', 2, delivery_mode='ready')
         row = dict(candidate('sell', 70), quote_at=self.now, flags=[])
         row['metrics']['net_bid'] = 93.6
         with self.connection:
