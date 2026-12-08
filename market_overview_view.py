@@ -114,6 +114,7 @@ def _show_sectors(sectors, sample, platform, hours):
 def show_market_overview(key, platforms):
     st.subheader('市场局势')
     platform = st.selectbox('板块样本平台', list(platforms), format_func=platforms.get, key='overview_platform')
+    st.link_button('查看龙头与未拉升观察', '?' + urlencode({'view': 'market', 'platform': platform, 'board': 'rotation'}))
     try:
         scan = progress(platform)
     except sqlite3.Error:

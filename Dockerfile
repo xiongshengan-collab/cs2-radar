@@ -14,6 +14,7 @@ RUN pip install --no-cache-dir -r requirements.txt \
     && install -d -o radar -g radar /data /app/.streamlit
 
 COPY *.py radar.ico ./
+COPY data/cs2_item_graph.json data/CSGO-API-LICENSE ./data/
 COPY .streamlit/config.toml .streamlit/config.toml
 USER radar
 CMD ["python", "-m", "streamlit", "run", "app.py", "--server.address=0.0.0.0", "--server.port=8501", "--server.headless=true"]

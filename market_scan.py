@@ -17,6 +17,10 @@ from market_population import (
     PAGE_INTERVAL, POPULATION_MAX, POPULATION_MIN, POPULATION_TTL, USER_AGENT,
     PopulationError, fetch_counts, page_client, read_robots,
 )
+from market_rotation import (
+    REPORT_MAX_AGE, ROTATION_INTERVAL, SCHEMA as ROTATION_SCHEMA, case_observations, due_case_names,
+    rotation_report, update_rotation,
+)
 from market_signals import (
     ACTION_QUOTE_AGE, BEHAVIOR_VERSION, EARLY_BUY_MIN, TIMEFRAMES, assess, confirm,
     market_patterns, reclassify_risk, trend,
@@ -106,7 +110,7 @@ def _connect():
     connection = db()
     connection.row_factory = sqlite3.Row
     try:
-        connection.executescript(SCHEMA + ALERT_SCHEMA + SALES_SCHEMA)
+        connection.executescript(SCHEMA + ALERT_SCHEMA + SALES_SCHEMA + ROTATION_SCHEMA)
     except sqlite3.Error:
         connection.close()
         raise
@@ -370,6 +374,19 @@ def population_info(item):
                WHERE p.item=? AND p.fetched_at>=?""", (item, time.time() - POPULATION_TTL),
         ).fetchone()
     return dict(row) if row is not None else {}
+
+
+def rotation_snapshot(platform, now):
+    with closing(_connect()) as connection:
+        return rotation_report(connection, platform, now)
+
+
+def collection_case_labels(items):
+    if not items:
+        return {}
+    placeholders = ','.join('?' for _ in items)
+    with closing(_connect()) as connection:
+        return dict(connection.execute(f'SELECT item,label FROM market_catalog WHERE item IN ({placeholders})', items))
 
 
 def wear_groups(items):
@@ -671,7 +688,7 @@ def _evaluate_batch(run, names, records, now):
     return results, snapshots
 
 
-def _commit_batch(run_id, owner, results, snapshots):
+def _commit_batch(run_id, owner, results, snapshots, case_quotes=()):
     with closing(_connect()) as connection, connection:
         connection.execute('BEGIN IMMEDIATE')
         if not connection.execute(
@@ -727,6 +744,11 @@ def _commit_batch(run_id, owner, results, snapshots):
             done += 1
             valid += result['quote_at'] is not None
         write_snapshots(connection, snapshots)
+        connection.executemany(
+            """INSERT INTO market_case_quotes VALUES (?,?,?,?)
+               ON CONFLICT(platform,item) DO UPDATE SET checked_at=excluded.checked_at,quote_at=excluded.quote_at""",
+            case_quotes,
+        )
         connection.execute(
             """UPDATE market_runs SET processed=processed+?, valid=valid+?, lease_until=?,
                       note=CASE WHEN note LIKE '%将自动重试这批报价。' THEN '' ELSE note END WHERE id=?""",
@@ -835,30 +857,59 @@ def _pending_reviews(run_id, limit):
         return connection.execute(
             f"""SELECT m.item,m.detail FROM market_wear_queue q
                JOIN market_items m ON m.run_id=q.run_id AND m.item=q.item
+               JOIN market_runs r ON r.id=q.run_id
+               LEFT JOIN market_rotation_reports rr ON rr.platform=r.platform AND rr.computed_at>=?
+               LEFT JOIN market_rotation_targets rt ON rt.platform=rr.platform AND rt.item=q.item AND rt.quote_at=m.quote_at
                WHERE q.run_id=? AND q.review=1 AND {non_stattrak_sql('q.item')}
                ORDER BY m.quote_at>=? DESC,
                         EXISTS (SELECT 1 FROM json_each(m.detail, '$.supply_events') j
                                 WHERE json_extract(j.value, '$.kind') IN ('support','pressure')) DESC,
+                        COALESCE(json_extract(rt.detail,'$.book_confirmed'),0) DESC,
+                        COALESCE(rt.score,0) DESC,
                         m.signal='review' DESC, m.signal='volatile' DESC,
                         COALESCE(json_array_length(m.detail, '$.supply_events'), 0) DESC,
-                        m.quote_at, m.item LIMIT ?""", (run_id, time.time() - ACTION_QUOTE_AGE, limit),
+                        m.quote_at, m.item LIMIT ?""",
+            (time.time() - REPORT_MAX_AGE, run_id, time.time() - ACTION_QUOTE_AGE, limit),
         ).fetchall()
+
+
+def _refresh_rotation(run_id, platform, now):
+    try:
+        with closing(_connect()) as connection:
+            update_rotation(connection, platform, now)
+            with connection:
+                connection.execute(
+                    """UPDATE market_wear_queue SET review=1 WHERE run_id=? AND item IN (
+                           SELECT q.item FROM market_wear_queue q
+                           JOIN market_items m ON m.run_id=q.run_id AND m.item=q.item
+                           JOIN market_rotation_targets t ON t.item=q.item AND t.platform=? AND t.quote_at=m.quote_at
+                           WHERE q.run_id=? AND q.done=1 AND q.review=0 AND m.quote_at>=?
+                             AND m.signal IN ('wait','review') AND json_type(m.detail,'$.technical') IS NULL
+                           ORDER BY json_extract(t.detail,'$.book_confirmed') DESC,t.score DESC,q.item LIMIT 6
+                       )""", (run_id, platform, run_id, now - ACTION_QUOTE_AGE),
+                )
+    except (OSError, ValueError, sqlite3.Error):
+        logging.getLogger(__name__).warning('板块联动暂时无法更新，本轮继续复核普通行情。')
 
 
 def _record_buy_observations(connection, platform, now, item=None):
     observations = connection.execute(
         """SELECT l.item,m.label,m.detail,r.fee,p.copies AS population,p.fetched_at AS population_at,
-                  s.fetched_at AS sales_at,s.versions AS sales_versions
+                  s.fetched_at AS sales_at,s.versions AS sales_versions,rt.detail AS rotation_detail
            FROM market_latest l JOIN market_items m ON m.run_id=l.run_id AND m.item=l.item
            JOIN market_runs r ON r.id=m.run_id JOIN market_population p ON p.item=m.item
            LEFT JOIN skinport_sales s ON s.item=m.item
+           LEFT JOIN market_rotation_reports rr ON rr.platform=l.platform AND rr.computed_at>=?
+           LEFT JOIN market_rotation_targets rt ON rt.platform=rr.platform AND rt.item=l.item AND rt.quote_at=m.quote_at
            WHERE l.platform=? AND m.quote_at BETWEEN ? AND ? AND (? IS NULL OR m.item=?)
              AND (m.signal='buy' OR (m.signal='wait' AND json_extract(m.detail,'$.candidate')='buy'))""",
-        (platform, now - ACTION_QUOTE_AGE, now + 300, item, item),
+        (now - REPORT_MAX_AGE, platform, now - ACTION_QUOTE_AGE, now + 300, item, item),
     ).fetchall()
     for observation in observations:
         fields = dict(observation)
         result = json.loads(fields.pop('detail'))
+        if rotation := fields.pop('rotation_detail'):
+            result['rotation'] = json.loads(rotation)
         check = volume_check(result.get('technical'), fields.pop('sales_at'),
                              json.loads(fields.pop('sales_versions') or '[]'), now)
         record_buy_alert(connection, {**result, **fields, 'platform': platform, 'volume_check': check}, now)
@@ -1086,6 +1137,7 @@ def _run(key, run_id, owner, *, until=None):
             holding_check_at = 0
             population_ready_at = 0
             sales_check_at = 0
+            rotation_check_at = 0
             robots = None
             while until is None or time.monotonic() < until:
                 run, names, delay = _reserve_batch(run_id, owner)
@@ -1098,6 +1150,9 @@ def _run(key, run_id, owner, *, until=None):
                         logging.getLogger(__name__).warning('暂时无法写入推送状态。')
                     alert_check_at = time.time() + 15
                 if not names:
+                    if time.monotonic() >= rotation_check_at:
+                        _refresh_rotation(run_id, run['platform'], time.time())
+                        rotation_check_at = time.monotonic() + ROTATION_INTERVAL
                     if time.monotonic() >= sales_check_at:
                         threading.Thread(target=_refresh_priority_sales, args=(run['platform'],), daemon=True).start()
                         sales_check_at = time.monotonic() + 90
@@ -1148,7 +1203,13 @@ def _run(key, run_id, owner, *, until=None):
                             _finish_review(run_id, owner, item, result)
                     continue
                 try:
-                    records = batch_prices(api, names)
+                    with closing(_connect()) as connection:
+                        cases = due_case_names(connection, run['platform'], time.time())
+                except (OSError, ValueError, sqlite3.Error):
+                    cases = []
+                names = names[:BATCH_SIZE - len(cases)]
+                try:
+                    records = batch_prices(api, names + cases)
                 except SteamOpenError as exc:
                     if not exc.retryable and not exc.rate_limited:
                         raise
@@ -1157,8 +1218,10 @@ def _run(key, run_id, owner, *, until=None):
                     _retry_batch(run_id, owner, f'{exc} 将自动重试这批报价。', delay)
                     continue
                 failures = 0
-                results, snapshots = _evaluate_batch(run, names, records, time.time())
-                if not _commit_batch(run_id, owner, results, snapshots):
+                now = time.time()
+                results, snapshots = _evaluate_batch(run, names, records, now)
+                case_quotes, case_snapshots = case_observations(run['platform'], cases, records, now)
+                if not _commit_batch(run_id, owner, results, snapshots + case_snapshots, case_quotes):
                     return
     except SteamOpenError as exc:
         _finish(run_id, owner, 'paused', f'{exc} 已保存进度，可以继续扫描。')

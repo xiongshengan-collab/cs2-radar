@@ -3,33 +3,16 @@ from contextlib import closing
 from math import isfinite
 from statistics import median
 
+from market_item_graph import sector_for
 from market_population import POPULATION_MAX, POPULATION_MIN, POPULATION_TTL
 from market_scan import _connect
 from market_signals import TIMEFRAMES, closed_klines
 from names_zh import non_stattrak_sql
 from radar_core import FUTURE_TOLERANCE, QUOTE_MAX_AGE, WINDOWS
 
-WEAPON_SECTORS = {
-    '步枪': {'AK-47', 'AUG', 'FAMAS', 'Galil AR', 'M4A1-S', 'M4A4', 'SG 553'},
-    '狙击枪': {'AWP', 'G3SG1', 'SCAR-20', 'SSG 08'},
-    '手枪': {'CZ75-Auto', 'Desert Eagle', 'Dual Berettas', 'Five-SeveN', 'Glock-18', 'P2000',
-           'P250', 'R8 Revolver', 'Tec-9', 'USP-S'},
-    '冲锋枪': {'MAC-10', 'MP5-SD', 'MP7', 'MP9', 'P90', 'PP-Bizon', 'UMP-45'},
-    '重武器': {'M249', 'MAG-7', 'Negev', 'Nova', 'Sawed-Off', 'XM1014'},
-}
-SECTORS = {weapon: sector for sector, weapons in WEAPON_SECTORS.items() for weapon in weapons}
 MIN_BOOK = 5
 MIN_COVERAGE = .20
 MOVE = .5
-
-
-def sector_for(item):
-    weapon, separator, _ = item.partition(' | ')
-    if not separator:
-        return None
-    if weapon.startswith('★ '):
-        return '手套' if weapon.endswith(('Gloves', 'Wraps')) else '刀具'
-    return SECTORS.get(weapon.removeprefix('Souvenir '))
 
 
 def _sample_rows(platform, hours, now):

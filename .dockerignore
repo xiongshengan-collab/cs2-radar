@@ -3,6 +3,9 @@
 !requirements.txt
 !*.py
 !radar.ico
+!data/
+!data/cs2_item_graph.json
+!data/CSGO-API-LICENSE
 !.streamlit/
 !.streamlit/config.toml
 **/*secret*

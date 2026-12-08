@@ -9,11 +9,13 @@ import streamlit as st
 
 from decision_summary import TREND_LABELS, decision_evidence
 from inventory_view import purchase_form
+from market_item_graph import item_structure
 from market_population import POPULATION_MAX, POPULATION_MIN, item_url
 from market_scan import (
-    current_sell_signals, inspect_item, pause_scan, position_results, progress, standings, start_scan,
-    supply_observations,
+    collection_case_labels, current_sell_signals, inspect_item, pause_scan, position_results, progress,
+    rotation_snapshot, standings, start_scan, supply_observations,
 )
+from market_rotation_view import show_rotation
 from market_signals import (
     ACTION_COVERAGE_MIN, ACTION_MARGIN_MIN, ACTION_QUOTE_AGE, ACTION_SCORE_MIN,
     BUY_SCORE_MIN, CANDLE_PATTERN_DIRECTIONS, EARLY_BUY_MIN, SIGNALS, SUPPLY_STATES, SUPPLY_WINDOWS,
@@ -31,7 +33,8 @@ from trade_plan import BUY_STRONG, trade_plan
 from trade_plan_view import show_trade_plan
 
 STATE = {'running': '扫描中', 'pausing': '当前批次结束后暂停', 'paused': '已暂停', 'done': '已完成'}
-BOARDS = {'买入候选': 'buy', '折价观察': 'watch', '异动跟踪': 'supply', '出手候选': 'sell', '全部结果': 'all'}
+BOARDS = {'买入候选': 'buy', '折价观察': 'watch', '龙头跟随': 'rotation', '异动跟踪': 'supply',
+          '出手候选': 'sell', '全部结果': 'all'}
 BEHAVIOR_EVIDENCE = {
     'shape': '影线或价格形态', 'confirmed': '有下一根收盘验证',
     'book': '有 24 小时盘口变化', 'short_book': '有短时盘口变化',
@@ -271,7 +274,10 @@ def _reason_card(row, current_run, key, position):
             st.error(str(exc))
     cached = st.session_state.get('market_inspection')
     if _inspection_matches(cached, identity, row, time.time()):
+        original_quote = row['quote_at']
         row = {**row, **cached['analysis']}
+        if row['quote_at'] != original_quote:
+            row.pop('rotation', None)
         st.caption(f'手动复核于 {_local_time(cached["checked"])}（北京时间）。')
     if row['quote_at'] is not None and time.time() - row['quote_at'] > QUOTE_MAX_AGE:
         st.warning('此报价已过期，以下分数仅供回看。')
@@ -283,6 +289,9 @@ def _reason_card(row, current_run, key, position):
         row = with_volume_score(row, check, now)
         _raw_review(row)
     with summary:
+        if (structure := item_structure(row['item']))['collections'] or structure['cases']:
+            labels = collection_case_labels(structure['cases'])
+            row = dict(row, item_structure=structure | {'cases': tuple(labels.get(name, name) for name in structure['cases'])})
         show_trade_plan(row, position, f'market_plan_{current_run["platform"]}_{row["item"]}',
                         judgment=_judgment(row, now, holding=bool(position)), platform=current_run['platform'])
 
@@ -370,10 +379,16 @@ def _open_table_item(view_key, widget_key):
     _set_detail(view_key, st.session_state[widget_key])
 
 
-def _candidate_cards(rows, now, view_key, positions, platform):
+def _matched_rotation(row, rotations):
+    rotation = rotations.get(row['item'])
+    return dict(row, rotation=rotation) if rotation and rotation['quote_at'] == row['quote_at'] else row
+
+
+def _candidate_cards(rows, now, view_key, positions, platform, rotations):
     for index in range(0, len(rows), 2):
         columns = st.columns(2, gap='small')
         for column, row in zip(columns, rows[index:index + 2]):
+            row = _matched_rotation(row, rotations)
             side = row['signal']
             position = positions.get(row['item'])
             held = position['quantity'] if position else 0
@@ -517,6 +532,8 @@ def _market_board(key, platforms, mobile):
     st.caption(f'{platforms[platform]} · {state_label} · 最近有效报价 {last}')
 
     now = time.time()
+    report = rotation_snapshot(platform, now)
+    rotations = {entry['item']: entry for entry in report['targets']} if report else {}
     positions = monitored_positions(now)
     reviews = {pair: result for pair, result in position_results(positions).items() if pair[1] == platform}
     sell_directions = current_sell_signals(reviews, now)
@@ -537,6 +554,9 @@ def _market_board(key, platforms, mobile):
         if side in ('all', 'supply'):
             board_names[label] = label
             continue
+        if side == 'rotation':
+            board_names[label] = f'{label}  {len(rotations)}' if report else label
+            continue
         if side == 'watch':
             candidates[side] = standings(run['id'], side)
             capped = len(candidates[side]) == 100
@@ -548,6 +568,10 @@ def _market_board(key, platforms, mobile):
         count = len(candidates[side])
         board_names[label] = f'{"持仓出手" if side == "sell" else label}  {count}' + ('+' if capped else '')
     with st.container(key='scan_board'):
+        linked_board = st.query_params.get('board')
+        if linked_board == 'rotation' and not st.session_state.get('market_rotation_link'):
+            st.session_state.market_board = '龙头跟随'
+        st.session_state.market_rotation_link = linked_board == 'rotation'
         view = st.radio('榜单', list(BOARDS), format_func=board_names.get,
                         horizontal=True, key='market_board', label_visibility='collapsed')
     board = BOARDS[view]
@@ -570,11 +594,14 @@ def _market_board(key, platforms, mobile):
                     else '此确切外观已不在当前存世量范围或最新榜单。可在「饰品查询」核对完整 Steam 市场名。')
             st.link_button('SteamDT 饰品详情', item_url(detail))
         else:
-            _reason_card(row, run, key, positions.get(row['item']))
+            _reason_card(_matched_rotation(row, rotations), run, key, positions.get(row['item']))
         return
 
     if board == 'supply':
         _activity_board(run, platform, now, detail_key)
+        return
+    if board == 'rotation':
+        show_rotation(report, platform)
         return
     st.subheader('综合判断')
     if board == 'sell':
@@ -663,7 +690,7 @@ def _market_board(key, platforms, mobile):
                 previews += [row for row in candidates['watch'] if row['item'] not in previewed][:1]
                 if previews:
                     st.caption('本轮其他结果')
-                    _candidate_cards(previews, now, detail_key, positions, platform)
+                    _candidate_cards(previews, now, detail_key, positions, platform, rotations)
                 else:
                     st.button('查看全部结果', key=f'{detail_key}_all',
                               on_click=_open_all_results, args=(platform,))
@@ -675,9 +702,9 @@ def _market_board(key, platforms, mobile):
         pages = (len(rows) + page_size - 1) // page_size
         page = st.selectbox('结果页', range(1, pages + 1),
                             format_func=lambda p: f'第 {p} / {pages} 页') if pages > 1 else 1
-        _candidate_cards(rows[(page - 1) * page_size:page * page_size], now, detail_key, positions, platform)
+        _candidate_cards(rows[(page - 1) * page_size:page * page_size], now, detail_key, positions, platform, rotations)
     else:
-        _comparison_table(rows, now, detail_key, positions, platform)
+        _comparison_table([_matched_rotation(row, rotations) for row in rows], now, detail_key, positions, platform)
 
 
 def _open_all_results(platform):

@@ -1,4 +1,5 @@
 from market_signals import TIMEFRAMES, behavior_note, early_entry_limit
+from market_rotation import EDGE_LABEL, rotation_status
 
 
 TREND_LABELS = {'buy': '偏强', 'sell': '偏弱', 'neutral': '方向未确认', 'missing': '待核验'}
@@ -104,7 +105,28 @@ def decision_evidence(row, *, compact=False):
         labels = list(dict.fromkeys(p['label'] for p in row.get('patterns', [])))
         pattern = f'盘面观察 {"、".join(labels[:3])}，买卖方向待确认。' if labels else ''
     evidence = [reason, _trend_and_volume(row, compact), pattern]
+    if rotation := row.get('rotation'):
+        line = (f'联动观察 {rotation["score"]:.1f} 分 · {EDGE_LABEL[rotation["kind"]]}「{rotation["group"]}」'
+                f'。龙头 {rotation["leader_label"]} 24 小时 {rotation["leader_day"]:+.1f}%，'
+                f'本品 {rotation["day"]:+.1f}%。')
+        if not compact:
+            week = (f'近 7 日 {rotation["week"]:+.1f}%（{rotation["week_source"]}）。'
+                    if rotation['week'] is not None else '')
+            line += (f'在售 {rotation["supply_delta"]:+,} 件，近价求购 {rotation["demand_delta"]:+,} 件。'
+                     f'在售约占 SteamDT 观测存世的 {rotation["listing_ratio"]:.3f}%。'
+                     f'{week}{rotation["relation"]}{rotation_status(rotation)}。')
+        evidence.append(line)
     if not compact:
+        if structure := row.get('item_structure'):
+            parts = []
+            for key, label in (('collections', '收藏品'), ('rarities', '稀有度'), ('cases', '已核实武器箱来源')):
+                if names := structure.get(key):
+                    tail = f'等 {len(names)} 个' if len(names) > 3 else ''
+                    parts.append(f'{label} {"、".join(names[:3])}{tail}')
+            if parts:
+                evidence.append(' · '.join(parts) + '。')
+            for description, source in structure.get('supply_history', ()):
+                evidence.append(f'{description}。[Valve 更新]({source})')
         evidence.extend((_current_book(row), _book_movement(row)))
         seen = reason
         for risk in (*row.get('flags', []), *row.get('notes', [])):
