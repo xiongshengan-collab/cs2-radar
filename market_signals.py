@@ -3,6 +3,7 @@ from statistics import median
 import pandas as pd
 
 from candle_patterns import additional_patterns
+from market_rotation import MAX_LAGGARD_DAY, MAX_LAGGARD_WEEK, MAX_ROTATION_POINTS, REPORT_MAX_AGE
 from market_volume import buy_volume_points, early_volume_conflict
 from radar_core import MAX_EFFECTIVE_SPREAD, flow_changes, indicators
 
@@ -770,17 +771,48 @@ def _pattern_grade(grade, patterns, side):
                 swing_notes=grade['swing_notes'] + [note])
 
 
+def _active_rotation(result, now):
+    rotation = result.get('rotation')
+    if (rotation and now is not None and rotation.get('quote_at') is not None
+            and result.get('quote_at') == rotation['quote_at']
+            and rotation.get('leader_quote_at') is not None
+            and rotation.get('observed_at') is not None
+            and 0 <= now - rotation['observed_at'] <= REPORT_MAX_AGE
+            and 0 <= now - rotation['quote_at'] <= ACTION_QUOTE_AGE
+            and 0 <= now - rotation['leader_quote_at'] <= ACTION_QUOTE_AGE):
+        return rotation
+    return None
+
+
+def _rotation_points(result, now):
+    entry = _active_rotation(result, now)
+    if not entry or entry['week'] is None:
+        return 0
+    if entry.get('extended') and entry['week'] > MAX_LAGGARD_WEEK and entry['day'] >= MAX_LAGGARD_DAY:
+        return -2
+    if not entry['book_confirmed'] or not -5 <= entry['week'] <= MAX_LAGGARD_WEEK or entry['day'] > MAX_LAGGARD_DAY:
+        return 0
+    return {'trade_up': MAX_ROTATION_POINTS, 'gold': MAX_ROTATION_POINTS, 'case': 2, 'collection': 2, 'sector': 1}.get(
+        entry['kind'], 0,
+    )
+
+
 def _combined_buy_score(result, base, now, *, early=False):
     points = buy_volume_points(result.get('volume_check'), now, early=early)
     maximum = EARLY_BUY_MAX if early else (100 if result['buy_raw'] >= BUY_STRONG else BUY_STRONG - .1)
-    result.update(buy_base=base, buy_volume_points=points)
-    return round(max(0., min(maximum, base + sum(points.values()))), 1)
+    volume_score = round(max(0., min(maximum, base + sum(points.values()))), 1)
+    score = round(max(0., min(maximum, volume_score + _rotation_points(result, now))), 1)
+    result.update(buy_base=base, buy_volume_points=points, buy_volume_effect=round(volume_score - base, 1),
+                  buy_rotation_points=round(score - volume_score, 1))
+    return score
 
 
-def with_volume_score(row, check, now):
+def with_market_score(row, check, now):
     result = dict(row, volume_check=check)
-    if (row.get('candidate') == 'buy' and row.get('technical') and row.get('rules')
-            and (check or row.get('buy_volume_points'))):
+    if not _active_rotation(result, now):
+        result.pop('rotation', None)
+    if (result.get('candidate') == 'buy' and result.get('technical') and result.get('rules')
+            and (check or result.get('buy_volume_points') or result.get('rotation') or result.get('buy_rotation_points'))):
         result['rules'] = [dict(rule) for rule in row['rules']]
         confirm(result, row['technical'], now=now)
     return result
@@ -834,7 +866,8 @@ def confirm(result, technical, *, now=None):
     coverage, buy, sell = _totals(result['rules'])
     result.update(coverage=coverage, buy=buy, buy_raw=buy, sell=sell, technical=technical, long=long,
                   patterns=patterns, behavior_version=BEHAVIOR_VERSION, buy_stage=None,
-                  behavior_block=None, buy_base=buy, buy_volume_points={})
+                  behavior_block=None, buy_base=buy, buy_volume_points={},
+                  buy_volume_effect=0., buy_rotation_points=0.)
     if candidate is None:
         return result
     opposing = _opposing_behavior(patterns, candidate)

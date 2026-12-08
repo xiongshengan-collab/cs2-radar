@@ -9,7 +9,7 @@ from inventory import held_quantity, holdings, purchase_lots, record_exit, recor
 from market_scan import (
     current_sell_signals, inspect_item, latest_result, population_info, position_results, save_position_review,
 )
-from market_signals import ACTION_QUOTE_AGE, with_volume_score
+from market_signals import ACTION_QUOTE_AGE, with_market_score
 from market_volume_view import show_volume
 from names_zh import is_stattrak, zh
 from public_inventory import InventoryError
@@ -125,7 +125,7 @@ def _position_quote(key, item, platform, position, namespace='inventory'):
     summary = st.container()
     with st.expander('核对成交与盘面记录'):
         check = show_volume(item, namespace, result.get('technical'), embedded=True)
-        result = with_volume_score(result, check, time.time())
+        result = with_market_score(result, check, time.time())
         for pattern in result.get('patterns', []):
             st.markdown(f'**{pattern["label"]}** · {pattern["evidence"]}')
             if pattern.get('invalidation'):

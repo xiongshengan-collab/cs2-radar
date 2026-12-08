@@ -17,6 +17,7 @@ HOUR = 3600
 MIN_BOOK = 5
 MAX_LAGGARD_DAY = 3.0
 MAX_LAGGARD_WEEK = 8.0
+MAX_ROTATION_POINTS = 3
 EDGE_LABEL = {
     'trade_up': '同收藏品汰换原料', 'gold': '同箱红皮汰换稀有物品',
     'case': '同箱产出', 'collection': '同收藏品', 'sector': '同类板块',
@@ -24,6 +25,8 @@ EDGE_LABEL = {
 
 
 def rotation_status(entry):
+    if entry.get('extended'):
+        return '近 7 日与 24 小时均已拉升'
     if not entry['book_confirmed']:
         return '低涨幅预观察 · 等盘口承接'
     if entry['week'] is None:
@@ -71,24 +74,30 @@ def case_observations(platform, names, records, now):
     return observations, stored
 
 
-def _samples(connection, platform, now):
+def _samples(connection, platform, now, probe=None):
+    item, result = probe if probe is not None else (None, {})
     return connection.execute(
-        f"""WITH current AS (
-                SELECT l.item,m.label,m.quote_at,p.copies,
-                       json_extract(m.detail,'$.technical.day.side') AS daily,
-                       json_extract(m.detail,'$.technical.week.side') AS weekly,
-                       json_extract(m.detail,'$.technical.day.chart[#-1].c') AS close_recent,
-                       json_extract(m.detail,'$.technical.day.chart[#-8].c') AS close_prior,
-                       json_extract(m.detail,'$.technical.day.chart[#-1].t') AS day_recent,
-                       json_extract(m.detail,'$.technical.day.chart[#-8].t') AS day_prior
+        f"""WITH latest_skins AS (
+                SELECT l.item,m.label,p.copies,
+                       CASE WHEN l.item=:item THEN :quote_at ELSE m.quote_at END AS quote_at,
+                       CASE WHEN l.item=:item THEN :signal ELSE m.signal END AS signal,
+                       CASE WHEN l.item=:item THEN :detail ELSE m.detail END AS detail
                 FROM market_latest l
                 JOIN market_items m ON m.run_id=l.run_id AND m.item=l.item
                 JOIN market_population p ON p.item=l.item
-                WHERE l.platform=:platform AND m.quote_at BETWEEN :fresh AND :future
-                  AND m.signal IN ('buy','sell','wait','review')
-                  AND {non_stattrak_sql('l.item')}
+                WHERE l.platform=:platform AND {non_stattrak_sql('l.item')}
                   AND p.copies BETWEEN :population_min AND :population_max
                   AND p.fetched_at BETWEEN :population_fresh AND :now
+            ), current AS (
+                SELECT item,label,quote_at,copies,
+                       json_extract(detail,'$.technical.day.side') AS daily,
+                       json_extract(detail,'$.technical.week.side') AS weekly,
+                       json_extract(detail,'$.technical.day.chart[#-1].c') AS close_recent,
+                       json_extract(detail,'$.technical.day.chart[#-8].c') AS close_prior,
+                       json_extract(detail,'$.technical.day.chart[#-1].t') AS day_recent,
+                       json_extract(detail,'$.technical.day.chart[#-8].t') AS day_prior
+                FROM latest_skins
+                WHERE quote_at BETWEEN :fresh AND :future AND signal IN ('buy','sell','wait','review')
                 UNION ALL
                 SELECT q.item,c.label,q.quote_at,NULL,NULL,NULL,NULL,NULL,NULL,NULL
                 FROM market_case_quotes q JOIN market_catalog c ON c.item=q.item
@@ -113,7 +122,8 @@ def _samples(connection, platform, now):
         {'platform': platform, 'now': now, 'fresh': now - QUOTE_MAX_AGE, 'future': now + FUTURE_TOLERANCE,
          'population_min': POPULATION_MIN, 'population_max': POPULATION_MAX, 'population_fresh': now - POPULATION_TTL,
          'day_window': 86400 + WINDOWS[24], 'hour_window': HOUR + WINDOWS[1], 'week_window': 7 * 86400 + 6 * HOUR,
-         'minimum': MIN_BOOK},
+         'minimum': MIN_BOOK, 'item': item, 'quote_at': result.get('quote_at'),
+         'signal': result.get('signal'), 'detail': json.dumps({'technical': result.get('technical')})},
     ).fetchall()
 
 
@@ -205,13 +215,18 @@ def _catalog_edges(move, graph, labels, family_leaders, case_leaders, collection
 
 
 def _matched(move, edge):
-    kind, group, leader, explanation = edge
+    kind, _, leader, _ = edge
     if (leader['family'] == move['family'] or abs(leader['quote_at'] - move['quote_at']) > 30 * 60
             or leader['day'] - move['day'] < 3 or leader['past'] - move['past'] < 2):
         return None
     supported = _supported(move)
     if not supported and kind == 'sector':
         return None
+    return _rotation_entry(move, edge, supported)
+
+
+def _rotation_entry(move, edge, supported):
+    kind, group, leader, explanation = edge
     grade = {'trade_up': 24, 'gold': 24, 'case': 20, 'collection': 16, 'sector': 10}[kind]
     score = round(grade + min(22., 2.2 * leader['day']) + min(16., 2 * (leader['day'] - move['day']))
                   + min(12., max(0., -move['supply_pct'] / 2)) + min(12., max(0., move['demand_pct'] / 3))
@@ -232,6 +247,17 @@ def _matched(move, edge):
     }
 
 
+def _extended(move, edge):
+    kind, _, leader, _ = edge
+    if (kind not in ('case', 'gold', 'trade_up', 'collection')
+            or move['week'] is None or move['week'] <= MAX_LAGGARD_WEEK
+            or move['day'] < MAX_LAGGARD_DAY or abs(leader['quote_at'] - move['quote_at']) > 30 * 60
+            or leader['family'] == move['family'] or leader['past'] - move['past'] < 1
+            or move['demand_pct'] is None):
+        return None
+    return _rotation_entry(move, edge, False) | {'extended': True}
+
+
 def analyze_rotation(rows, graph):
     labels = {row['item']: row['label'] for row in rows}
     moves = [move for row in rows if (move := _sample(row))]
@@ -249,16 +275,21 @@ def analyze_rotation(rows, graph):
     collection_leaders = {group: max(matches, key=lambda m: m['day']) for group, members in collections.items()
                           if len(members) >= 3 and (matches := [m for m in members if m['item'] in leaders])}
     case_leaders = {name: leaders[name] for name in graph['cases'] if name in leaders}
-    targets = []
+    targets, risks = [], []
     for move in wear_moves:
-        if not _is_laggard(move):
+        low = _is_laggard(move)
+        heat = move['week'] is not None and move['week'] > MAX_LAGGARD_WEEK and move['day'] >= MAX_LAGGARD_DAY
+        if not (low or heat):
             continue
         edges = list(_catalog_edges(move, graph, labels, family_leaders, case_leaders, collection_leaders))
         if leader := sector_leaders.get(move['sector']):
             edges.append(('sector', move['sector'], leader, '同类中已有领涨与上涨扩散，候选盘口出现承接。'))
-        matches = [match for edge in edges if (match := _matched(move, edge))]
+        describe = _matched if low else _extended
+        matches = [match for edge in edges if (match := describe(move, edge))]
         if matches:
-            targets.append(max(matches, key=lambda match: (match['book_confirmed'], match['score'], match['leader_day'])))
+            (targets if low else risks).append(max(matches, key=lambda match: (
+                match['book_confirmed'], match['score'], match['leader_day'],
+            )))
     listed = ([('板块', group, leader) for group, leader in sector_leaders.items()]
               + [('收藏品', graph['collections'][group][0], leader) for group, leader in collection_leaders.items()]
               + [('武器箱', leader['label'], leader) for leader in case_leaders.values()])
@@ -276,12 +307,13 @@ def analyze_rotation(rows, graph):
         'case_comparable': len(moves) - len(wear_moves), 'case_total': len(graph['cases']),
         'leaders': leader_rows,
         'targets': sorted(targets, key=lambda item: (not item['book_confirmed'], -item['score'], item['item'])),
+        'risks': risks,
     }
 
 
 def update_rotation(connection, platform, now):
     report = analyze_rotation(_samples(connection, platform, now), item_graph())
-    targets = report.pop('targets')
+    targets = report.pop('targets') + report.pop('risks')
     with connection:
         connection.execute(
             """INSERT INTO market_rotation_reports VALUES (?,?,?)
@@ -296,25 +328,34 @@ def update_rotation(connection, platform, now):
         )
 
 
-def rotation_report(connection, platform, now):
-    report = connection.execute('SELECT computed_at,detail FROM market_rotation_reports WHERE platform=?',
-                                (platform,)).fetchone()
-    if report is None or not 0 <= now - report['computed_at'] <= REPORT_MAX_AGE:
+LIVE_LEADER = """
+    (EXISTS(
+        SELECT 1 FROM market_case_quotes q WHERE q.platform=t.platform
+          AND q.item=json_extract(t.detail,'$.leader') AND q.quote_at=json_extract(t.detail,'$.leader_quote_at')
+    ) OR EXISTS(
+        SELECT 1 FROM market_latest a JOIN market_items g ON g.run_id=a.run_id AND g.item=a.item
+        WHERE a.platform=t.platform AND a.item=json_extract(t.detail,'$.leader')
+          AND g.quote_at=json_extract(t.detail,'$.leader_quote_at') AND g.signal IN ('buy','sell','wait','review')
+    ))
+"""
+
+
+def rotation_join(platform, item, quote_at, *, bounds='? AND ?'):
+    return f"""LEFT JOIN market_rotation_reports rr ON rr.platform={platform} AND rr.computed_at BETWEEN {bounds}
+               LEFT JOIN market_rotation_targets t ON t.platform=rr.platform AND t.item={item}
+                 AND t.quote_at={quote_at} AND {LIVE_LEADER}"""
+
+
+def rotation_detail_sql(platform, item, quote_at):
+    return f"""(SELECT json_set(t.detail,'$.observed_at',rr.computed_at)
+                FROM market_rotation_targets t JOIN market_rotation_reports rr ON rr.platform=t.platform
+                WHERE t.platform={platform} AND t.item={item} AND t.quote_at={quote_at}
+                  AND rr.computed_at BETWEEN :rotation_after AND :now AND {LIVE_LEADER})"""
+
+
+def recheck_rotation(connection, platform, item, result, now):
+    if result.get('quote_at') is None or result.get('signal') not in ('buy', 'sell', 'wait', 'review'):
         return None
-    targets = connection.execute(
-        """SELECT t.detail FROM market_rotation_targets t JOIN market_latest l
-           ON l.platform=t.platform AND l.item=t.item JOIN market_items m ON m.run_id=l.run_id AND m.item=l.item
-           WHERE t.platform=? AND t.quote_at=m.quote_at AND t.quote_at BETWEEN ? AND ?
-             AND m.signal IN ('buy','wait','review')
-             AND (EXISTS(
-                 SELECT 1 FROM market_case_quotes q WHERE q.platform=t.platform
-                  AND q.item=json_extract(t.detail,'$.leader') AND q.quote_at=json_extract(t.detail,'$.leader_quote_at')
-               ) OR EXISTS(
-                 SELECT 1 FROM market_latest a JOIN market_items g ON g.run_id=a.run_id AND g.item=a.item
-                  WHERE a.platform=t.platform AND a.item=json_extract(t.detail,'$.leader')
-                  AND g.quote_at=json_extract(t.detail,'$.leader_quote_at') AND g.signal IN ('buy','sell','wait','review')
-               ))
-           ORDER BY json_extract(t.detail,'$.book_confirmed') DESC,t.score DESC,t.item""",
-        (platform, now - QUOTE_MAX_AGE, now + FUTURE_TOLERANCE),
-    )
-    return json.loads(report['detail']) | {'computed_at': report['computed_at'], 'targets': [json.loads(row[0]) for row in targets]}
+    report = analyze_rotation(_samples(connection, platform, now, probe=(item, result)), item_graph())
+    return next((entry | {'observed_at': int(now)} for entry in (*report['targets'], *report['risks'])
+                 if entry['item'] == item and entry['quote_at'] == result['quote_at']), None)

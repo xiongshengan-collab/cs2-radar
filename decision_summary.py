@@ -43,9 +43,8 @@ def _trend_and_volume(row, compact):
     text = ' · '.join(observations) + source + '。'
     if not compact and check.get('blocked_side'):
         text += f' {check["label"]}。'
-    if not compact and row.get('buy_volume_points') and row.get('buy_base') is not None:
-        change = row['buy'] - row['buy_base']
-        text += f' 成交佐证实际调整买入分 {change:+.1f}。'
+    if not compact and row.get('buy_volume_points'):
+        text += f' 成交佐证实际调整买入分 {row.get("buy_volume_effect", 0):+.1f}。'
     if not compact and long and long.get('evidence'):
         text += f' {long["evidence"]}'
     return text
@@ -106,15 +105,19 @@ def decision_evidence(row, *, compact=False):
         pattern = f'盘面观察 {"、".join(labels[:3])}，买卖方向待确认。' if labels else ''
     evidence = [reason, _trend_and_volume(row, compact), pattern]
     if rotation := row.get('rotation'):
-        line = (f'联动观察 {rotation["score"]:.1f} 分 · {EDGE_LABEL[rotation["kind"]]}「{rotation["group"]}」'
-                f'。龙头 {rotation["leader_label"]} 24 小时 {rotation["leader_day"]:+.1f}%，'
+        points = row.get('buy_rotation_points', 0)
+        impact = f'，综合买入分 {points:+.1f} 分' if points else ''
+        line = (f'{EDGE_LABEL[rotation["kind"]]}「{rotation["group"]}」{impact}。'
+                f'龙头 {rotation["leader_label"]} 24 小时 {rotation["leader_day"]:+.1f}%，'
                 f'本品 {rotation["day"]:+.1f}%。')
         if not compact:
             week = (f'近 7 日 {rotation["week"]:+.1f}%（{rotation["week_source"]}）。'
                     if rotation['week'] is not None else '')
             line += (f'在售 {rotation["supply_delta"]:+,} 件，近价求购 {rotation["demand_delta"]:+,} 件。'
                      f'在售约占 SteamDT 观测存世的 {rotation["listing_ratio"]:.3f}%。'
-                     f'{week}{rotation["relation"]}{rotation_status(rotation)}。')
+                     f'{week}{rotation["relation"]}')
+            if row['signal'] != 'buy' or rotation.get('extended'):
+                line += f'{rotation_status(rotation)}。'
         evidence.append(line)
     if not compact:
         if structure := row.get('item_structure'):

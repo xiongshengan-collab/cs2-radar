@@ -9,9 +9,9 @@ from unittest.mock import patch
 
 from market_item_graph import item_graph, item_structure
 from market_rotation import (
-    CASE_INTERVAL, analyze_rotation, case_observations, due_case_names, rotation_report, rotation_status, update_rotation,
+    CASE_INTERVAL, analyze_rotation, case_observations, due_case_names, rotation_status, update_rotation,
 )
-from market_scan import _commit_batch, _connect, _new_round
+from market_scan import _commit_batch, _connect, _new_round, standings
 from radar_core import write_snapshots
 
 NOW = int(time.time())
@@ -51,6 +51,15 @@ class RotationTests(unittest.TestCase):
         late = analyze_rotation([sample(CASE, price=108, hour_price=100, case=True), follower], item_graph())
         self.assertEqual(late['targets'], [])
 
+    def test_extended_case_follower_requires_evidence_that_the_case_moved_first(self):
+        leader = sample(CASE, price=108, hour_price=105, case=True)
+        extended = sample(HIDEOUT, price=106, hour_price=101, week_price=90)
+        unrelated = sample('M4A1-S | Printstream (Factory New)', price=106, hour_price=101, week_price=90)
+        report = analyze_rotation([leader, extended, unrelated], item_graph())
+        self.assertEqual([(row['item'], row['extended']) for row in report['risks']], [(HIDEOUT, True)])
+        report = analyze_rotation([leader, extended | {'hour_price': 105}], item_graph())
+        self.assertEqual(report['risks'], [])
+
     def test_trade_up_tracks_only_adjacent_same_collection_and_actual_rare_pool(self):
         graph = item_graph()
         group, rank = graph['member_collections']['AK-47 | Inheritance'][0]
@@ -72,7 +81,7 @@ class RotationTests(unittest.TestCase):
                 connection.execute('INSERT INTO market_latest VALUES (?,?,?,?,0)', ('YOUPIN', HIDEOUT, run, HIDEOUT))
                 connection.execute(
                     'INSERT INTO market_items VALUES (?,?,?,?,?,?,?,?,?,?)',
-                    (run, HIDEOUT, HIDEOUT, 'wait', NOW, 15, 0, 70, 0, json.dumps({'signal': 'wait'})),
+                    (run, HIDEOUT, HIDEOUT, 'wait', NOW, 15, 0, 70, 0, json.dumps({'signal': 'wait', 'quote_at': NOW})),
                 )
                 write_snapshots(connection, [
                     (item, 'YOUPIN', at, price, supply, demand, demand)
@@ -90,8 +99,9 @@ class RotationTests(unittest.TestCase):
                 self.assertEqual(due_case_names(connection, 'YOUPIN', NOW + CASE_INTERVAL - 1), [])
                 self.assertEqual(due_case_names(connection, 'YOUPIN', NOW + CASE_INTERVAL), [CASE])
                 update_rotation(connection, 'YOUPIN', NOW)
-                entries = rotation_report(connection, 'YOUPIN', NOW)['targets']
+                entries = standings(run, 'watch')
                 self.assertEqual([row['item'] for row in entries], [HIDEOUT])
+                self.assertEqual(entries[0]['rotation']['leader'], CASE)
                 with connection:
                     connection.execute('UPDATE market_case_quotes SET quote_at=NULL WHERE item=?', (CASE,))
-                self.assertEqual(rotation_report(connection, 'YOUPIN', NOW)['targets'], [])
+                self.assertEqual(standings(run, 'watch'), [])

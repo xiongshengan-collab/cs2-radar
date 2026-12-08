@@ -150,11 +150,14 @@ def show_alert_status():
     newest = rows[0]
     seen = st.session_state.get('last_seen_buy_alert', 0)
     unread = [row for row in rows if row['id'] > seen and row.get('is_current')]
-    if unread:
-        st.caption(f'{len(unread)} 条有效买入提醒未读 · {unread[0]["label"]} {unread[0]["score"]:.1f} 分')
     observed = st.session_state.get('observed_buy_alert')
-    if observed is not None and unread and unread[0]['id'] > observed:
-        st.toast(f'新买入提醒 · {unread[0]["label"]} {unread[0]["score"]:.1f} 分')
+    if unread:
+        latest = unread[0]
+        score = latest.get('current_score')
+        label = f'{latest["label"]} {(latest["score"] if score is None else score):.1f} 分'
+        st.caption(f'{len(unread)} 条有效买入提醒未读 · {label}')
+        if observed is not None and latest['id'] > observed:
+            st.toast(f'新买入提醒 · {label}')
     st.session_state.observed_buy_alert = newest['id']
 
 
@@ -213,7 +216,12 @@ def show_alerts(platforms):
             and exit_state(delivery_status(positions[item], platform_code, now), result['quote_at']) == 'ready'
             and result['sell'] == row['score'] and trade_plan(result, now)['steps'])
         live_score = row.get('current_score')
-        score = f'{live_score:.1f} 分' if live_score is not None else f'{row["score"]:.1f} {"基础分" if buy else "分"}'
+        if live_score is not None:
+            score = f'{live_score:.1f} 分'
+        elif buy and row.get('trigger_score') is not None:
+            score = f'触发时 {row["trigger_score"]:.1f} 分'
+        else:
+            score = f'{row["score"]:.1f} {"基础分" if buy else "分"}'
         signal = '买入' if buy else EXIT_LABELS[row['state']] if blocked else '持仓出手'
         validity = '当前有效' if current else '行情风险记录' if blocked else '历史信号 · 下单前重新复核'
         with st.container(border=True):

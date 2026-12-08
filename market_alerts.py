@@ -14,7 +14,8 @@ import httpx
 
 from decision_summary import decision_evidence
 from market_population import POPULATION_MAX, POPULATION_MIN, POPULATION_TTL
-from market_signals import ACTION_QUOTE_AGE, with_volume_score
+from market_rotation import REPORT_MAX_AGE, SCHEMA as ROTATION_SCHEMA, rotation_detail_sql
+from market_signals import ACTION_QUOTE_AGE, with_market_score
 from market_volume import SALES_SCHEMA, early_volume_conflict, volume_blocks, volume_check
 from names_zh import is_stattrak, non_stattrak_sql
 from radar_core import db
@@ -48,6 +49,7 @@ LIVE_OBSERVATION = f"""
 
 def _bounds(now):
     return {'now': now, 'quote_after': now - ACTION_QUOTE_AGE, 'quote_before': now + 300,
+            'rotation_after': now - REPORT_MAX_AGE,
             'population_after': now - POPULATION_TTL, 'minimum': POPULATION_MIN, 'maximum': POPULATION_MAX}
 
 SCHEMA = """
@@ -55,7 +57,7 @@ CREATE TABLE IF NOT EXISTS market_alerts (
     id INTEGER PRIMARY KEY, platform TEXT NOT NULL, item TEXT NOT NULL, label TEXT NOT NULL,
     score REAL NOT NULL, quote_at INTEGER NOT NULL, created_at INTEGER NOT NULL,
     max_price TEXT NOT NULL, target TEXT NOT NULL, reason TEXT NOT NULL,
-    state TEXT NOT NULL, push_attempt_at INTEGER
+    state TEXT NOT NULL, push_attempt_at INTEGER, trigger_score REAL
 );
 CREATE INDEX IF NOT EXISTS market_alert_items ON market_alerts(platform,item,created_at);
 CREATE INDEX IF NOT EXISTS market_alert_observation ON market_alerts(platform,item,quote_at);
@@ -73,11 +75,23 @@ CREATE INDEX IF NOT EXISTS market_exit_time ON market_exit_alerts(created_at,id)
 """
 
 
+def ensure_trigger_score(connection):
+    def has_column():
+        return any(column[1] == 'trigger_score' for column in connection.execute('PRAGMA table_info(market_alerts)'))
+
+    if not has_column():
+        with connection:
+            connection.execute('BEGIN IMMEDIATE')
+            if not has_column():
+                connection.execute('ALTER TABLE market_alerts ADD COLUMN trigger_score REAL')
+
+
 def _db():
     connection = db()
     connection.row_factory = sqlite3.Row
     try:
-        connection.executescript(SCHEMA + SALES_SCHEMA)
+        connection.executescript(SCHEMA + SALES_SCHEMA + ROTATION_SCHEMA)
+        ensure_trigger_score(connection)
     except sqlite3.Error:
         connection.close()
         raise
@@ -98,7 +112,7 @@ def push_key():
 def record_buy_alert(connection, row, now):
     if is_stattrak(row['item']):
         return False
-    scored = with_volume_score(row, row.get('volume_check'), now)
+    scored = with_market_score(row, row.get('volume_check'), now)
     if scored['signal'] != 'buy':
         return False
     plan = trade_plan(scored, now)
@@ -124,10 +138,10 @@ def record_buy_alert(connection, row, now):
                   f'预计最早 {beijing_time(plan["estimated_unlock_at"])}（北京时间）可以转手。')
     reason = '\n\n'.join((score_text, *decision_evidence(scored)))
     connection.execute(
-        """INSERT INTO market_alerts(platform,item,label,score,quote_at,created_at,max_price,target,reason,state)
-           VALUES (?,?,?,?,?,?,?,?,?,?)""",
+        """INSERT INTO market_alerts(platform,item,label,score,quote_at,created_at,max_price,target,reason,state,trigger_score)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
         (row['platform'], row['item'], row['label'], row['buy'], row['quote_at'], int(now),
-         str(plan['price']), str(plan['target']), reason, 'app' if cooling_down else 'pending'),
+         str(plan['price']), str(plan['target']), reason, 'app' if cooling_down else 'pending', scored['buy']),
     )
     return True
 
@@ -137,8 +151,10 @@ def latest_alerts():
     with closing(_db()) as connection:
         if not connection.execute(f"SELECT 1 FROM market_alerts WHERE {non_stattrak_sql('item')} LIMIT 1").fetchone():
             return []
+        rotation = rotation_detail_sql('a.platform', 'a.item', 'a.quote_at')
         rows = connection.execute(
-            f'SELECT a.*, (SELECT m.detail {LIVE_OBSERVATION}) AS live_detail,s.fetched_at,s.versions '
+            f'SELECT a.*, (SELECT m.detail {LIVE_OBSERVATION}) AS live_detail,s.fetched_at,s.versions,'
+            f'{rotation} AS rotation_detail '
             f"FROM market_alerts a LEFT JOIN skinport_sales s ON s.item=a.item "
             f"WHERE {non_stattrak_sql('a.item')} ORDER BY a.id DESC LIMIT 30", _bounds(now),
         ).fetchall()
@@ -149,8 +165,11 @@ def _buy_live_status(alert, now):
     detail = alert.pop('live_detail')
     fetched_at, versions = alert.pop('fetched_at'), alert.pop('versions')
     base = json.loads(detail) if detail else {}
+    base.pop('rotation', None)
+    if rotation := alert.pop('rotation_detail', None):
+        base['rotation'] = json.loads(rotation)
     check = volume_check(base.get('technical'), fetched_at, json.loads(versions or '[]'), now) if detail else None
-    scored = with_volume_score(base, check, now)
+    scored = with_market_score(base, check, now)
     early_conflict = scored.get('buy_stage') == 'early' and early_volume_conflict(check, now)
     alert['is_current'] = (detail is not None and scored.get('signal', 'buy') == 'buy'
                            and not early_conflict and not volume_blocks(check, 'buy', now))
@@ -163,20 +182,21 @@ def signal_history(*, side='all', since=0, limit=21, now=None):
     with closing(_db()) as connection:
         has_market = connection.execute("SELECT 1 FROM sqlite_master WHERE name='market_latest'").fetchone()
         live_detail = f"CASE WHEN a.side='buy' THEN (SELECT m.detail {LIVE_OBSERVATION}) END" if has_market else 'NULL'
+        rotation = f"CASE WHEN a.side='buy' THEN {rotation_detail_sql('a.platform', 'a.item', 'a.quote_at')} END" if has_market else 'NULL'
         rows = connection.execute(
             f"""WITH timeline AS (
                     SELECT 'buy' AS side,id,platform,item,label,score,quote_at,created_at,max_price AS price,
-                           target, NULL AS net, NULL AS quantity,reason,state
+                           target, NULL AS net, NULL AS quantity,reason,state,trigger_score
                     FROM market_alerts WHERE :side IN ('all','buy') AND created_at>=:since
                         AND {non_stattrak_sql('item')}
                     UNION ALL
                     SELECT 'sell',id,platform,item,label,score,quote_at,created_at,price,
-                           NULL, net, quantity,reason,state
+                           NULL, net, quantity,reason,state,NULL
                     FROM market_exit_alerts WHERE :side IN ('all','sell') AND created_at>=:since
                         AND {non_stattrak_sql('item')}
                     ORDER BY created_at DESC,id DESC,side LIMIT :limit
                 )
-                SELECT a.*, {live_detail} AS live_detail,
+                SELECT a.*, {live_detail} AS live_detail, {rotation} AS rotation_detail,
                        s.fetched_at,s.versions
                 FROM timeline a LEFT JOIN skinport_sales s ON s.item=a.item AND a.side='buy'
                 ORDER BY a.created_at DESC,a.id DESC,a.side""",
@@ -188,7 +208,7 @@ def signal_history(*, side='all', since=0, limit=21, now=None):
         if alert['side'] == 'buy':
             _buy_live_status(alert, now)
         else:
-            for field in ('live_detail', 'fetched_at', 'versions'):
+            for field in ('live_detail', 'rotation_detail', 'fetched_at', 'versions'):
                 alert.pop(field)
         output.append(alert)
     return output
@@ -327,7 +347,7 @@ def _claim(now):
                       AND previous.push_attempt_at>=:cooldown_after
                       AND previous.state IN {BUY_PUSH_STATES}
                 )
-                ORDER BY a.score DESC,a.id LIMIT 1""",
+                ORDER BY COALESCE(a.trigger_score,a.score) DESC,a.id LIMIT 1""",
             dict(_bounds(now), retry_before=now - RECHECK_INTERVAL, cooldown_after=now - COOLDOWN),
         ).fetchone()
         if alert is not None:
@@ -354,18 +374,23 @@ def deliver_next(now=None, *, api=None, recheck):
             # The provider was unavailable. Retry while the original signal is fresh.
             connection.execute("UPDATE market_alerts SET state='pending' WHERE id=?", (alert['id'],))
             return
-        is_live = connection.execute(
-            f'SELECT EXISTS(SELECT 1 {LIVE_OBSERVATION}) FROM market_alerts a WHERE a.id=:id',
+        rotation = rotation_detail_sql('a.platform', 'a.item', 'a.quote_at')
+        live_row = connection.execute(
+            f"""SELECT (SELECT m.detail {LIVE_OBSERVATION}) AS live_detail,
+                       s.fetched_at,s.versions,{rotation} AS rotation_detail
+                FROM market_alerts a LEFT JOIN skinport_sales s ON s.item=a.item WHERE a.id=:id""",
             dict(_bounds(checked_at), id=alert['id']),
-        ).fetchone()[0]
-        if not checked or not is_live:
+        ).fetchone()
+        live = _buy_live_status(dict(live_row), checked_at) if live_row is not None else {}
+        if not checked or not live.get('is_current'):
             state = 'expired' if checked_at - alert['quote_at'] > ACTION_QUOTE_AGE else 'changed'
             connection.execute(
                 "UPDATE market_alerts SET state=?,push_attempt_at=NULL WHERE id=?", (state, alert['id']),
             )
             return
     details = checked if isinstance(checked, dict) else alert
-    title = f'CS2 买入提醒 {details["score"]:.1f} 分'
+    score = live.get('current_score') if details is alert else details['score']
+    title = f'CS2 买入提醒 {(details["score"] if score is None else score):.1f} 分'
     message = (f'{alert["label"]}\n\n{alert["item"]}\n\n'
                f'记录时间 {signal_time(alert["created_at"])}（北京时间）。'
                f'若现在到账，预计最早 {beijing_time(checked_at + TRADE_PROTECTION_SECONDS)}（北京时间）可以转手。'

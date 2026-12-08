@@ -5,17 +5,18 @@ import time
 import unittest
 from contextlib import closing
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import httpx
 import pandas as pd
 
+import market_alerts as alerts
 import market_scan as scan
 from market_signals import (
     BUY_SCORE_MIN, EARLY_BUY_MIN, WEIGHTS, assess, behavior_note, candle_wicks, confirm, market_patterns, reclassify_risk,
-    trend, with_volume_score,
+    trend, with_market_score,
 )
-from radar_core import candles, quotes, save
+from radar_core import candles, quotes, save, write_snapshots
 from steam_mcp import MCPError
 from trade_plan import trade_plan
 
@@ -43,6 +44,15 @@ def technical_points(days, rising, end):
          'open': price, 'close': price, 'high': price + 1, 'low': price - 1}
         for i, price in enumerate(100 + (i if rising else -i) for i in range(32))
     ]})
+
+
+def borderline_early_trial(demand=6):
+    result = assess(quotes(book(ask=88, demand=demand, bid=87), now=NOW), 'YOUPIN', pd.DataFrame(), .025)
+    end = pd.Timestamp('2026-12-06', tz='Asia/Shanghai')
+    day = trend(technical_points(1, True, end), 'day', NOW) | {'strength': 2}
+    week = trend(technical_points(7, True, end), 'week', NOW)
+    week.update(side='neutral', long=week['long'] | {'position': 25, 'score': 15})
+    return confirm(result, {'day': day, 'week': week})
 
 
 class MarketSignalTests(unittest.TestCase):
@@ -161,25 +171,20 @@ class MarketSignalTests(unittest.TestCase):
         self.assertEqual(confirm(result, {'day': day, 'week': failed})['signal'], 'wait')
 
     def test_volume_can_promote_a_borderline_early_trial_and_expires(self):
-        result = assess(quotes(book(ask=88, demand=6, bid=87), now=NOW), 'YOUPIN', pd.DataFrame(), .025)
-        end = pd.Timestamp('2026-12-06', tz='Asia/Shanghai')
-        day = trend(technical_points(1, True, end), 'day', NOW) | {'strength': 2}
-        week = trend(technical_points(7, True, end), 'week', NOW)
-        week.update(side='neutral', long=week['long'] | {'position': 25, 'score': 15})
-        confirm(result, {'day': day, 'week': week})
+        result = borderline_early_trial()
         self.assertEqual(result['signal'], 'wait')
         self.assertLess(result['buy'], EARLY_BUY_MIN)
         check = {'fetched_at': NOW, 'blocked_side': None, 'periods': {
             'day': {'kline': 'buy', 'sales': {'direction': 'buy'}},
         }}
-        rated = with_volume_score(result, check, NOW)
+        rated = with_market_score(result, check, NOW)
         self.assertEqual((rated['signal'], rated['buy_volume_points']), ('buy', {'day': 2}))
         self.assertAlmostEqual(rated['buy'], result['buy'] + 2)
         self.assertEqual(result['signal'], 'wait')
-        expired = with_volume_score(rated, None, NOW + 7201)
+        expired = with_market_score(rated, None, NOW + 7201)
         self.assertEqual((expired['signal'], expired['buy']), ('wait', result['buy']))
         falling = check | {'periods': {'day': {'kline': 'buy', 'sales': {'direction': 'sell'}}}}
-        downgraded = with_volume_score(rated, falling, NOW)
+        downgraded = with_market_score(rated, falling, NOW)
         self.assertEqual((downgraded['signal'], downgraded['buy_volume_points']), ('wait', {'day': -2}))
 
         item = 'AK-47 | Volume Test (Factory New)'
@@ -201,6 +206,65 @@ class MarketSignalTests(unittest.TestCase):
             picks = scan.standings(run_id, 'buy')
             self.assertEqual([(row['item'], row['buy_volume_points']) for row in picks], [(item, {'day': 2})])
             self.assertEqual(scan.standings(run_id, 'watch'), [])
+
+    def test_case_leadership_changes_the_buy_decision_and_requires_live_confirmation(self):
+        now = int(time.time())
+        platform = 'YOUPIN'
+        case = 'Kilowatt Case'
+        item = 'Dual Berettas | Hideout (Factory New)'
+        result = borderline_early_trial(demand=8) | {'quote_at': now}
+        self.assertEqual(result['signal'], 'wait')
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {
+            'RADAR_DB': str(Path(tmp) / 'rotation.sqlite3'), 'SERVERCHAN_SENDKEY': 'SCTRotationTest000',
+        }):
+            with closing(scan._connect()) as connection, connection:
+                run = scan._new_round(connection, platform, .025, 'rotation-test', now)
+                connection.execute('INSERT INTO market_catalog VALUES (?,?,?)', (case, '千瓦武器箱', now))
+                connection.execute('INSERT INTO market_case_quotes VALUES (?,?,?,?)', (platform, case, now, now))
+                connection.execute('INSERT INTO market_population VALUES (?,?,?)', (item, 25_000, now))
+                connection.execute('INSERT INTO market_latest VALUES (?,?,?,?,0)', (platform, item, run, item))
+                connection.execute('INSERT INTO market_items VALUES (?,?,?,?,?,?,?,?,?,?)',
+                                   (run, item, '测试饰品') + scan._result_fields(result))
+                write_snapshots(connection, [
+                    (case, platform, now - 86400, 100, 100, 10, 10),
+                    (case, platform, now - 3600, 105, 90, 16, 16),
+                    (case, platform, now, 108, 80, 18, 18),
+                    (item, platform, now - 604800, 86, 30, 5, 5),
+                    (item, platform, now - 86400, 87, 30, 5, 5),
+                    (item, platform, now - 3600, 87.5, 25, 6, 6),
+                    (item, platform, now, 88, 20, 8, 8),
+                ])
+            self.assertEqual(scan.standings(run, 'buy'), [])
+            scan._refresh_rotation(run, platform, now)
+            pick, = scan.standings(run, 'buy')
+            self.assertAlmostEqual(pick['buy'], result['buy'] + 2)
+            self.assertEqual((pick['item'], pick['buy_rotation_points'], pick['buy_volume_effect']), (item, 2, 0))
+            self.assertTrue(trade_plan(pick, now)['ready'])
+            self.assertEqual(scan.standings(run, 'watch'), [])
+            alert, = alerts.latest_alerts()
+            self.assertEqual((alert['current_score'], alert['trigger_score']), (pick['buy'], pick['buy']))
+            self.assertIn('千瓦武器箱', alert['reason'])
+            self.assertIn('综合买入分 +2.0', alert['reason'])
+
+            for entry in (pick['rotation'] | {'book_confirmed': False}, pick['rotation'] | {'week': None},
+                          pick['rotation'] | {'observed_at': now - scan.REPORT_MAX_AGE - 1}):
+                self.assertEqual(with_market_score(pick | {'rotation': entry}, None, now)['signal'], 'wait')
+            overheated = pick['rotation'] | {'extended': True, 'day': 4, 'week': 12}
+            volume = {'fetched_at': now, 'blocked_side': None, 'periods': {'day': {'kline': 'buy', 'sales': {'direction': 'buy'}}}}
+            adjusted = with_market_score(pick | {'rotation': overheated}, volume, now)
+            self.assertEqual((adjusted['signal'], adjusted['buy_volume_effect'], adjusted['buy_rotation_points']), ('wait', 2, -2))
+
+            def invalidated(_):
+                with closing(scan._connect()) as connection, connection:
+                    connection.execute('UPDATE market_case_quotes SET quote_at=NULL WHERE item=?', (case,))
+                return True
+
+            provider = Mock()
+            alerts.deliver_next(now, api=provider, recheck=invalidated)
+            provider.post.assert_not_called()
+            self.assertEqual(scan.standings(run, 'buy'), [])
+            historic, = alerts.signal_history(side='buy')
+            self.assertEqual((historic['state'], historic['current_score'], historic['trigger_score']), ('changed', None, pick['buy']))
 
     def test_sell_still_needs_both_periods_and_insufficient_data_can_block_it(self):
         reviewed = assess(quotes(book(ask=111, demand=5, bid=109), now=NOW), 'YOUPIN', pd.DataFrame(), .025)

@@ -64,6 +64,7 @@ class MarketViewTests(unittest.TestCase):
             app.run()
             self.assertFalse(app.exception)
             self.assertIn('综合判断', [heading.value for heading in app.subheader])
+            self.assertFalse(any('龙头跟随' in option for option in app.radio(key='market_board').options))
             self.assertTrue(any('没有通过买入条件' in message.value for message in app.info))
             next(button for button in app.button if button.label == '查看综合判断').click().run()
             self.assertFalse(app.exception)

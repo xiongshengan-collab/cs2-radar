@@ -12,19 +12,19 @@ from uuid import uuid4
 import pandas as pd
 
 from decision_summary import decision_evidence
-from market_alerts import SCHEMA as ALERT_SCHEMA, deliver_next, notify_exit, record_buy_alert
+from market_alerts import SCHEMA as ALERT_SCHEMA, deliver_next, ensure_trigger_score, notify_exit, record_buy_alert
 from market_population import (
     PAGE_INTERVAL, POPULATION_MAX, POPULATION_MIN, POPULATION_TTL, USER_AGENT,
     PopulationError, fetch_counts, page_client, read_robots,
 )
 from market_rotation import (
-    REPORT_MAX_AGE, ROTATION_INTERVAL, SCHEMA as ROTATION_SCHEMA, case_observations, due_case_names,
-    rotation_report, update_rotation,
+    MAX_ROTATION_POINTS, REPORT_MAX_AGE, ROTATION_INTERVAL, SCHEMA as ROTATION_SCHEMA, case_observations,
+    due_case_names, recheck_rotation, rotation_join, update_rotation,
 )
 from market_signals import (
     ACTION_QUOTE_AGE, BEHAVIOR_VERSION, EARLY_BUY_MIN, TIMEFRAMES, assess, confirm,
     market_patterns, reclassify_risk, trend,
-    with_volume_score,
+    with_market_score,
 )
 from market_volume import (
     MAX_BUY_VOLUME_POINTS, SALES_BATCH, SALES_SCHEMA, SALES_TTL, read_sales, refresh_sales, volume_check,
@@ -111,6 +111,7 @@ def _connect():
     connection.row_factory = sqlite3.Row
     try:
         connection.executescript(SCHEMA + ALERT_SCHEMA + SALES_SCHEMA + ROTATION_SCHEMA)
+        ensure_trigger_score(connection)
     except sqlite3.Error:
         connection.close()
         raise
@@ -177,11 +178,13 @@ def standings(run_id, signal, include_old=False, term='', min_buy=EARLY_BUY_MIN,
     if signal == 'patterns':
         filters.append('l.patterns>0')
     elif signal == 'watch':
-        filters.extend(("m.signal IN ('wait','review','buy')", "json_extract(m.detail, '$.buy_setup')=1"))
+        filters.extend(("m.signal IN ('wait','review','buy')",
+                        """(json_extract(m.detail,'$.buy_setup')=1
+                          OR (t.detail IS NOT NULL AND NOT COALESCE(json_extract(t.detail,'$.extended'),0)))"""))
     elif signal == 'buy':
         filters.append("(m.signal='buy' OR (m.signal='wait' AND json_extract(m.detail, '$.candidate')='buy'))")
         filters.append('m.buy>=?')
-        params.append(max(min_buy, EARLY_BUY_MIN) - MAX_BUY_VOLUME_POINTS)
+        params.append(max(min_buy, EARLY_BUY_MIN) - MAX_BUY_VOLUME_POINTS - MAX_ROTATION_POINTS)
     elif signal == 'wait':
         filters.append("m.signal IN ('wait','buy')")
     elif signal != 'all':
@@ -213,33 +216,43 @@ def standings(run_id, signal, include_old=False, term='', min_buy=EARLY_BUY_MIN,
     with closing(_connect()) as connection:
         rows = connection.execute(
             f'SELECT m.run_id,m.item,m.label,m.detail,r.fee,p.copies,p.fetched_at,h.holders,'
-            f's.fetched_at AS sales_at,s.versions AS sales_versions FROM market_latest l '
+            f's.fetched_at AS sales_at,s.versions AS sales_versions,'
+            f'json_set(t.detail,\'$.observed_at\',rr.computed_at) AS rotation_detail FROM market_latest l '
             f'JOIN market_items m ON m.run_id=l.run_id AND m.item=l.item '
             f'JOIN market_population p ON p.item=m.item '
             f'LEFT JOIN market_holders h ON h.item=p.item AND h.fetched_at>=p.fetched_at '
             f'LEFT JOIN skinport_sales s ON s.item=m.item '
-            f'JOIN market_runs r ON r.id=m.run_id WHERE {" AND ".join(filters)} '
-            f'ORDER BY {order}, m.quote_at DESC, m.item {limit}', params,
+            f'JOIN market_runs r ON r.id=m.run_id {rotation_join("l.platform", "l.item", "m.quote_at")} '
+            f'WHERE {" AND ".join(filters)} ORDER BY {order}, m.quote_at DESC, m.item {limit}',
+            (now - REPORT_MAX_AGE, now, *params),
         ).fetchall()
-    records = [dict(_review_with_volume(row, now),
+    records = [dict(_review_with_market_data(row, now),
         item=row['item'], label=row['label'], round_id=row['run_id'], fee=row['fee'],
         population=row['copies'], population_at=row['fetched_at'], holders=row['holders'],
     ) for row in rows]
-    if signal in ('buy', 'watch', 'wait'):
-        states = {'wait', 'review'} if signal == 'watch' else {signal}
-        records = [row for row in records if row['signal'] in states]
+    if signal == 'watch':
+        records = [row for row in records if row['signal'] in ('wait', 'review')
+                   and (row.get('buy_setup') or (row.get('rotation') and not row['rotation'].get('extended')))]
+    elif signal in ('buy', 'wait'):
+        records = [row for row in records if row['signal'] == signal]
     if signal == 'buy':
         records = [row for row in records if row['buy'] >= max(min_buy, EARLY_BUY_MIN)]
         records.sort(key=lambda row: (-row['buy'], -(row['quote_at'] or 0), row['item']))
+    elif signal == 'watch':
+        records.sort(key=lambda row: (row.get('buy_rotation_points', 0) <= 0,
+                                      not bool((row.get('rotation') or {}).get('book_confirmed'))))
     return records[:100]
 
 
-def _review_with_volume(row, now):
+def _review_with_market_data(row, now):
     detail = json.loads(row['detail'])
+    detail.pop('rotation', None)
+    if rotation := row['rotation_detail']:
+        detail['rotation'] = json.loads(rotation)
     check = volume_check(
         detail.get('technical'), row['sales_at'], json.loads(row['sales_versions'] or '[]'), now,
     )
-    return with_volume_score(detail, check, now)
+    return with_market_score(detail, check, now)
 
 
 def _refresh_priority_sales(platform):
@@ -326,19 +339,24 @@ def position_results(items):
             rows = connection.execute(
                 f"""WITH held(item) AS (VALUES {placeholders})
                     SELECT l.item,l.platform,r.fee,m.detail,p.copies,p.fetched_at,r.started_at AS observed_at,0 AS exact,
-                           s.fetched_at AS sales_at,s.versions AS sales_versions
+                           s.fetched_at AS sales_at,s.versions AS sales_versions,
+                           json_set(t.detail,'$.observed_at',rr.computed_at) AS rotation_detail
                     FROM held h JOIN market_latest l ON l.item=h.item
                     JOIN market_items m ON m.run_id=l.run_id AND m.item=l.item
                     JOIN market_runs r ON r.id=m.run_id LEFT JOIN market_population p ON p.item=l.item
                     LEFT JOIN skinport_sales s ON s.item=l.item
+                    {rotation_join('l.platform', 'l.item', 'm.quote_at')}
                     UNION ALL
-                    SELECT w.item,w.platform,w.fee,w.detail,p.copies,p.fetched_at,w.observed_at,1,s.fetched_at,s.versions
+                    SELECT w.item,w.platform,w.fee,w.detail,p.copies,p.fetched_at,w.observed_at,1,s.fetched_at,s.versions,
+                           json_set(t.detail,'$.observed_at',rr.computed_at)
                     FROM held h JOIN market_position_reviews w ON w.item=h.item
                     LEFT JOIN market_population p ON p.item=w.item
-                    LEFT JOIN skinport_sales s ON s.item=w.item""", batch,
+                    LEFT JOIN skinport_sales s ON s.item=w.item
+                    {rotation_join('w.platform', 'w.item', "json_extract(w.detail,'$.quote_at')")}""",
+                (*batch, now - REPORT_MAX_AGE, now, now - REPORT_MAX_AGE, now),
             )
             for row in rows:
-                detail = _review_with_volume(row, now)
+                detail = _review_with_market_data(row, now)
                 observed_at = row['observed_at'] if row['exact'] else _observation_time(detail, row['observed_at'])
                 rank = (observed_at, row['exact'])
                 key = (row['item'], row['platform'])
@@ -374,11 +392,6 @@ def population_info(item):
                WHERE p.item=? AND p.fetched_at>=?""", (item, time.time() - POPULATION_TTL),
         ).fetchone()
     return dict(row) if row is not None else {}
-
-
-def rotation_snapshot(platform, now):
-    with closing(_connect()) as connection:
-        return rotation_report(connection, platform, now)
 
 
 def collection_case_labels(items):
@@ -848,7 +861,14 @@ def inspect_item(key, name, platform, fee):
         long, patterns = market_patterns(result, technical)
         result.update(technical=technical, long=long, patterns=patterns, behavior_version=BEHAVIOR_VERSION)
     fetched_at, versions = read_sales(name)
-    result['volume_check'] = volume_check(technical, fetched_at, versions, time.time())
+    now = time.time()
+    result['volume_check'] = volume_check(technical, fetched_at, versions, now)
+    try:
+        with closing(_connect()) as connection:
+            if rotation := recheck_rotation(connection, platform, name, result, now):
+                result['rotation'] = rotation
+    except (OSError, ValueError, sqlite3.Error):
+        logging.getLogger(__name__).warning('饰品联动数据暂不可用，已返回基础复核。')
     return result
 
 
@@ -858,18 +878,17 @@ def _pending_reviews(run_id, limit):
             f"""SELECT m.item,m.detail FROM market_wear_queue q
                JOIN market_items m ON m.run_id=q.run_id AND m.item=q.item
                JOIN market_runs r ON r.id=q.run_id
-               LEFT JOIN market_rotation_reports rr ON rr.platform=r.platform AND rr.computed_at>=?
-               LEFT JOIN market_rotation_targets rt ON rt.platform=rr.platform AND rt.item=q.item AND rt.quote_at=m.quote_at
+               {rotation_join("r.platform", "q.item", "m.quote_at")}
                WHERE q.run_id=? AND q.review=1 AND {non_stattrak_sql('q.item')}
                ORDER BY m.quote_at>=? DESC,
                         EXISTS (SELECT 1 FROM json_each(m.detail, '$.supply_events') j
                                 WHERE json_extract(j.value, '$.kind') IN ('support','pressure')) DESC,
-                        COALESCE(json_extract(rt.detail,'$.book_confirmed'),0) DESC,
-                        COALESCE(rt.score,0) DESC,
+                        COALESCE(json_extract(t.detail,'$.book_confirmed'),0) DESC,
+                        CASE WHEN NOT COALESCE(json_extract(t.detail,'$.extended'),0) THEN COALESCE(t.score,0) ELSE 0 END DESC,
                         m.signal='review' DESC, m.signal='volatile' DESC,
                         COALESCE(json_array_length(m.detail, '$.supply_events'), 0) DESC,
                         m.quote_at, m.item LIMIT ?""",
-            (time.time() - REPORT_MAX_AGE, run_id, time.time() - ACTION_QUOTE_AGE, limit),
+            (time.time() - REPORT_MAX_AGE, time.time(), run_id, time.time() - ACTION_QUOTE_AGE, limit),
         ).fetchall()
 
 
@@ -878,6 +897,7 @@ def _refresh_rotation(run_id, platform, now):
         with closing(_connect()) as connection:
             update_rotation(connection, platform, now)
             with connection:
+                connection.execute('BEGIN IMMEDIATE')
                 connection.execute(
                     """UPDATE market_wear_queue SET review=1 WHERE run_id=? AND item IN (
                            SELECT q.item FROM market_wear_queue q
@@ -885,29 +905,32 @@ def _refresh_rotation(run_id, platform, now):
                            JOIN market_rotation_targets t ON t.item=q.item AND t.platform=? AND t.quote_at=m.quote_at
                            WHERE q.run_id=? AND q.done=1 AND q.review=0 AND m.quote_at>=?
                              AND m.signal IN ('wait','review') AND json_type(m.detail,'$.technical') IS NULL
+                             AND NOT COALESCE(json_extract(t.detail,'$.extended'),0)
                            ORDER BY json_extract(t.detail,'$.book_confirmed') DESC,t.score DESC,q.item LIMIT 6
                        )""", (run_id, platform, run_id, now - ACTION_QUOTE_AGE),
                 )
+                _record_buy_observations(connection, platform, now)
     except (OSError, ValueError, sqlite3.Error):
         logging.getLogger(__name__).warning('板块联动暂时无法更新，本轮继续复核普通行情。')
 
 
 def _record_buy_observations(connection, platform, now, item=None):
     observations = connection.execute(
-        """SELECT l.item,m.label,m.detail,r.fee,p.copies AS population,p.fetched_at AS population_at,
-                  s.fetched_at AS sales_at,s.versions AS sales_versions,rt.detail AS rotation_detail
+        f"""SELECT l.item,m.label,m.detail,r.fee,p.copies AS population,p.fetched_at AS population_at,
+                   s.fetched_at AS sales_at,s.versions AS sales_versions,
+                   json_set(t.detail,'$.observed_at',rr.computed_at) AS rotation_detail
            FROM market_latest l JOIN market_items m ON m.run_id=l.run_id AND m.item=l.item
            JOIN market_runs r ON r.id=m.run_id JOIN market_population p ON p.item=m.item
            LEFT JOIN skinport_sales s ON s.item=m.item
-           LEFT JOIN market_rotation_reports rr ON rr.platform=l.platform AND rr.computed_at>=?
-           LEFT JOIN market_rotation_targets rt ON rt.platform=rr.platform AND rt.item=l.item AND rt.quote_at=m.quote_at
+           {rotation_join("l.platform", "l.item", "m.quote_at")}
            WHERE l.platform=? AND m.quote_at BETWEEN ? AND ? AND (? IS NULL OR m.item=?)
              AND (m.signal='buy' OR (m.signal='wait' AND json_extract(m.detail,'$.candidate')='buy'))""",
-        (now - REPORT_MAX_AGE, platform, now - ACTION_QUOTE_AGE, now + 300, item, item),
+        (now - REPORT_MAX_AGE, now, platform, now - ACTION_QUOTE_AGE, now + 300, item, item),
     ).fetchall()
     for observation in observations:
         fields = dict(observation)
         result = json.loads(fields.pop('detail'))
+        result.pop('rotation', None)
         if rotation := fields.pop('rotation_detail'):
             result['rotation'] = json.loads(rotation)
         check = volume_check(result.get('technical'), fields.pop('sales_at'),
@@ -1098,7 +1121,7 @@ def _confirm_notification_quote(key, alert):
     if current['quote_at'] < alert['quote_at']:
         return None
     now = time.time()
-    scored = with_volume_score(current, current.get('volume_check'), now)
+    scored = with_market_score(current, current.get('volume_check'), now)
     row = dict(scored, fee=alert['fee'], population=alert['population'], population_at=alert['population_at'])
     plan = trade_plan(row, now)
     if (scored['signal'] != 'buy' or not plan or not plan['ready']
@@ -1117,7 +1140,9 @@ def _check_holding(key, platform, fee):
             return
         row = inspect_item(key, item, platform, fee)
         save_position_review(platform, item, fee, row)
-        notify_exit(dict(row, item=item, platform=platform, fee=fee), time.time())
+        now = time.time()
+        reviewed = with_market_score(dict(row, item=item, platform=platform, fee=fee), row.get('volume_check'), now)
+        notify_exit(reviewed, now)
     except (InventoryError, MCPError, ValueError, sqlite3.Error):
         logging.getLogger(__name__).warning('本次持仓复核暂不可用，将继续扫描其他饰品。')
 
