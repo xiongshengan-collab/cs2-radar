@@ -72,3 +72,12 @@ class InventorySignalTests(unittest.TestCase):
         self.assertTrue(steam_rows['出手状态'].iloc[0].startswith('⚠ 出手信号'))
         self.assertEqual(steam_rows['出手状态'].iloc[1], '等待有效报价')
         self.assertTrue(app.dataframe[2].value['出手状态'].iloc[0].startswith('⚠ 出手信号'))
+
+        next(button for button in app.button if button.label == '取消出手追踪（自用）').click().run()
+        self.assertFalse(app.exception)
+        self.assertFalse(any('有有效出手信号' in warning.value for warning in app.warning))
+        self.assertEqual(app.dataframe[0].value['出手状态'].iloc[0], '自用 · 出手追踪已取消')
+        self.assertEqual(app.dataframe[0].value['Steam 已核实件数'].iloc[0], 2)
+        next(button for button in app.button if button.label == '恢复出手追踪').click().run()
+        self.assertFalse(app.exception)
+        self.assertIn('1 款持仓有有效出手信号', app.warning[0].value)

@@ -8,9 +8,12 @@ from unittest.mock import Mock, patch
 
 from inventory import held_quantity, record_exit, record_purchase
 from market_alerts import latest_exit_alerts, notify_exit
+from market_scan import current_sell_signals
 from public_inventory import InventoryError
-from steam_watch import PURCHASE_INTERVAL, configure_profile, monitored_positions, next_position, steam_snapshot, sync_steam
-from trade_availability import delivery_status
+from steam_watch import (
+    PURCHASE_INTERVAL, configure_profile, monitored_positions, next_position, set_exit_tracking, steam_snapshot, sync_steam,
+)
+from trade_availability import TRADE_PROTECTION_SECONDS, delivery_status
 from test_trade_workflow import ITEM, candidate
 
 ID = '76561198012345678'
@@ -70,6 +73,53 @@ class SteamWatchTests(unittest.TestCase):
         self.assertEqual(monitored_positions(self.now)[ITEM]['quantity'], 2)
         self.assertEqual(monitored_positions(self.now)[ITEM]['registered_quantity'], 1)
         self.assertEqual(held_quantity(ITEM), 1)
+
+    def test_recent_steam_assets_use_a_baseline_or_estimated_unlock_and_keep_purchase_counts_separate(self):
+        older = 'AUG | Previously present (Factory New)'
+        newer = 'Nova | Recently observed (Factory New)'
+        configure_profile(ID)
+        initial = self.snapshot({older: 1, ITEM: 2}) | {
+            'assets': {'1': (older, 1, None), '2': (ITEM, 2, self.now + 86400), '3': (None, 0, None)},
+            'assets_comparable': True,
+        }
+        with patch('steam_watch.read_inventory', return_value=initial):
+            self.assertTrue(sync_steam(force=True, now=self.now))
+        positions = monitored_positions(self.now)
+        self.assertIsNone(positions[older]['steam_recent'])
+        self.assertEqual(positions[ITEM]['steam_recent']['recent_at'], self.now + 86400 - TRADE_PROTECTION_SECONDS)
+        self.assertEqual(next_position('YOUPIN', self.now), ITEM)
+
+        at = self.now + 40
+        following = initial | {'read_at': at, 'counts': {older: 1, newer: 1},
+                               'assets': {'1': (older, 1, None), '4': (newer, 1, None)}}
+        with patch('steam_watch.read_inventory', return_value=following):
+            self.assertTrue(sync_steam(force=True, now=at))
+        with patch('inventory.time.time', return_value=at):
+            record_purchase(newer, '登记同一件饰品', 'YOUPIN', 1)
+        positions = monitored_positions(at)
+        self.assertNotIn(ITEM, positions)
+        self.assertEqual(positions[newer]['quantity'], 1)
+        self.assertEqual((positions[newer]['recent_purchased'], positions[newer]['steam_recent']['estimated']), (1, 0))
+        self.assertEqual(positions[newer]['steam_recent']['recent_at'], at)
+
+    def test_personal_use_untracks_exit_and_keeps_stock_then_can_resume(self):
+        with patch('inventory.time.time', return_value=self.now):
+            record_purchase(ITEM, '自用库存', 'YOUPIN', 2, delivery_mode='ready')
+        row = dict(candidate('sell', 72), quote_at=self.now)
+        row['metrics']['net_bid'] = 93.6
+        set_exit_tracking(ITEM, False)
+        position = monitored_positions(self.now)[ITEM]
+        self.assertEqual((position['quantity'], position['exit_tracking']), (2, False))
+        self.assertIsNone(next_position('YOUPIN', self.now))
+        self.assertEqual(current_sell_signals({(ITEM, 'YOUPIN'): row}, self.now, positions={ITEM: position}), {})
+        provider = Mock()
+        self.assertFalse(notify_exit(row, self.now, api=provider))
+        provider.post.assert_not_called()
+        self.assertEqual(latest_exit_alerts(), [])
+        set_exit_tracking(ITEM, True)
+        self.assertTrue(monitored_positions(self.now)[ITEM]['exit_tracking'])
+        self.assertEqual(next_position('YOUPIN', self.now), ITEM)
+        self.assertTrue(notify_exit(row, self.now, push=False))
 
     def test_registered_buys_keep_their_priority_and_are_not_added_to_steam_counts(self):
         regular = 'AUG | Steam Only (Factory New)'

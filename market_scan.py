@@ -13,6 +13,7 @@ import pandas as pd
 
 from decision_summary import decision_evidence
 from market_alerts import SCHEMA as ALERT_SCHEMA, deliver_next, ensure_trigger_score, notify_exit, record_buy_alert
+from market_entry import LOW_ENTRY_STAGE
 from market_population import (
     PAGE_INTERVAL, POPULATION_MAX, POPULATION_MIN, POPULATION_TTL, USER_AGENT,
     PopulationError, fetch_counts, page_client, read_robots,
@@ -180,6 +181,8 @@ def standings(run_id, signal, include_old=False, term='', min_buy=EARLY_BUY_MIN,
     elif signal == 'watch':
         filters.extend(("m.signal IN ('wait','review','buy')",
                         """(json_extract(m.detail,'$.buy_setup')=1
+                          OR json_type(m.detail,'$.low_entry')='object'
+                          OR (json_extract(m.detail,'$.book_support.sustained')=1 AND json_type(m.detail,'$.technical') IS NULL)
                           OR (t.detail IS NOT NULL AND NOT COALESCE(json_extract(t.detail,'$.extended'),0)))"""))
     elif signal == 'buy':
         filters.append("(m.signal='buy' OR (m.signal='wait' AND json_extract(m.detail, '$.candidate')='buy'))")
@@ -232,14 +235,17 @@ def standings(run_id, signal, include_old=False, term='', min_buy=EARLY_BUY_MIN,
     ) for row in rows]
     if signal == 'watch':
         records = [row for row in records if row['signal'] in ('wait', 'review')
-                   and (row.get('buy_setup') or (row.get('rotation') and not row['rotation'].get('extended')))]
+                   and (row.get('buy_setup') or row.get('low_entry')
+                        or ((row.get('book_support') or {}).get('sustained') and not row.get('technical'))
+                        or (row.get('rotation') and not row['rotation'].get('extended')))]
     elif signal in ('buy', 'wait'):
         records = [row for row in records if row['signal'] == signal]
     if signal == 'buy':
         records = [row for row in records if row['buy'] >= max(min_buy, EARLY_BUY_MIN)]
-        records.sort(key=lambda row: (-row['buy'], -(row['quote_at'] or 0), row['item']))
+        records.sort(key=lambda row: (row.get('buy_stage') != LOW_ENTRY_STAGE, -row['buy'], -(row['quote_at'] or 0), row['item']))
     elif signal == 'watch':
-        records.sort(key=lambda row: (row.get('buy_rotation_points', 0) <= 0,
+        records.sort(key=lambda row: (bool(row.get('buy_heat')), not bool((row.get('low_entry') or {}).get('sustained')),
+                                      not bool(row.get('low_entry')), row.get('buy_rotation_points', 0) <= 0,
                                       not bool((row.get('rotation') or {}).get('book_confirmed'))))
     return records[:100]
 
@@ -264,10 +270,12 @@ def _refresh_priority_sales(platform):
                     SELECT e.item,e.quote_at,CASE WHEN e.kind IN ('support','pressure') THEN 0 ELSE 2 END AS priority
                     FROM market_supply_events e WHERE e.platform=? AND e.quote_at>=? AND e.kind!='unverified'
                     UNION ALL
-                    SELECT l.item,m.quote_at,1 FROM market_latest l
+                    SELECT l.item,m.quote_at,CASE WHEN json_type(m.detail,'$.low_entry')='object' THEN -1 ELSE 1 END
+                    FROM market_latest l
                     JOIN market_items m ON m.run_id=l.run_id AND m.item=l.item
                     WHERE l.platform=? AND m.quote_at>=? AND
-                    (m.signal IN ('buy','sell') OR json_extract(m.detail,'$.buy_setup')=1)
+                    (m.signal IN ('buy','sell') OR json_extract(m.detail,'$.buy_setup')=1
+                     OR json_type(m.detail,'$.low_entry')='object')
                 )
                 SELECT f.item FROM focus f LEFT JOIN skinport_sales s ON s.item=f.item
                 WHERE (s.fetched_at IS NULL OR s.fetched_at<?) AND instr(f.item,',')=0
@@ -373,9 +381,11 @@ def latest_result(platform, item):
 def current_sell_signals(results, now, *, positions=None):
     signals, ranks = {}, {}
     for (item, platform), result in results.items():
+        position = positions.get(item) if positions is not None else None
+        if positions is not None and (not position or not position.get('exit_tracking', True)):
+            continue
         if result['signal'] != 'sell' or not trade_plan(result, now)['steps']:
             continue
-        position = positions.get(item) if positions is not None else None
         ready = position and exit_state(delivery_status(position, platform, now), result['quote_at']) == 'ready'
         rank = (bool(ready), result['sell'], result['quote_at'])
         if item not in ranks or rank > ranks[item]:
@@ -881,6 +891,7 @@ def _pending_reviews(run_id, limit):
                {rotation_join("r.platform", "q.item", "m.quote_at")}
                WHERE q.run_id=? AND q.review=1 AND {non_stattrak_sql('q.item')}
                ORDER BY m.quote_at>=? DESC,
+                        COALESCE(json_extract(m.detail,'$.book_support.sustained'),0) DESC,
                         EXISTS (SELECT 1 FROM json_each(m.detail, '$.supply_events') j
                                 WHERE json_extract(j.value, '$.kind') IN ('support','pressure')) DESC,
                         COALESCE(json_extract(t.detail,'$.book_confirmed'),0) DESC,
@@ -1129,7 +1140,8 @@ def _confirm_notification_quote(key, alert):
         _update_checked_signal(alert, current)
         return False
     reason = '\n\n'.join(decision_evidence(row))
-    return {'score': scored['buy'], 'max_price': plan['price'], 'target': plan['target'], 'reason': reason}
+    return {'score': scored['buy'], 'max_price': plan['price'], 'target': plan['target'], 'reason': reason,
+            'buy_stage': scored.get('buy_stage')}
 
 
 def _check_holding(key, platform, fee):

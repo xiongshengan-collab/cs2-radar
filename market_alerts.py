@@ -13,13 +13,14 @@ from zoneinfo import ZoneInfo
 import httpx
 
 from decision_summary import decision_evidence
+from market_entry import LOW_ENTRY_STAGE, TRIAL_STAGES, entry_heat
 from market_population import POPULATION_MAX, POPULATION_MIN, POPULATION_TTL
 from market_rotation import REPORT_MAX_AGE, SCHEMA as ROTATION_SCHEMA, rotation_detail_sql
 from market_signals import ACTION_QUOTE_AGE, with_market_score
 from market_volume import SALES_SCHEMA, early_volume_conflict, volume_blocks, volume_check
 from names_zh import is_stattrak, non_stattrak_sql
 from radar_core import db
-from steam_watch import monitored_positions
+from steam_watch import exit_tracking_paused, monitored_positions, recent_position_text
 from trade_availability import EXIT_LABELS, TRADE_PROTECTION_SECONDS, beijing_time, delivery_status, delivery_text, exit_state
 from trade_plan import trade_plan
 
@@ -170,8 +171,9 @@ def _buy_live_status(alert, now):
         base['rotation'] = json.loads(rotation)
     check = volume_check(base.get('technical'), fetched_at, json.loads(versions or '[]'), now) if detail else None
     scored = with_market_score(base, check, now)
-    early_conflict = scored.get('buy_stage') == 'early' and early_volume_conflict(check, now)
+    early_conflict = scored.get('buy_stage') in TRIAL_STAGES and early_volume_conflict(check, now)
     alert['is_current'] = (detail is not None and scored.get('signal', 'buy') == 'buy'
+                           and not entry_heat(scored, scored.get('technical') or {})
                            and not early_conflict and not volume_blocks(check, 'buy', now))
     alert['current_score'] = scored.get('buy') if alert['is_current'] else None
     return alert
@@ -263,7 +265,7 @@ def notify_exit(row, now, *, api=None, push=True):
     if row['signal'] != 'sell' or is_stattrak(row['item']):
         return False
     position = monitored_positions(now).get(row['item'])
-    if position is None:
+    if position is None or not position.get('exit_tracking', True):
         return False
     label, quantity = position['label'], position['quantity']
     delivery = delivery_status(position, row['platform'], now)
@@ -274,10 +276,13 @@ def notify_exit(row, now, *, api=None, push=True):
         return False
     metric = row['metrics']
     detail = f'{EXIT_LABELS[availability]}。{delivery_text(delivery, now)}。'
-    reason = '\n\n'.join((detail, *decision_evidence(row)))
+    recent = recent_position_text(position)
+    reason = '\n\n'.join(filter(None, (detail, recent, *decision_evidence(row))))
     key = push_key() if push and sellable else ''
     with closing(_db()) as connection, connection:
         connection.execute('BEGIN IMMEDIATE')
+        if exit_tracking_paused(connection, row['item']):
+            return False
         recorded = connection.execute(
             f'''SELECT id,state,created_at FROM market_exit_alerts WHERE platform=? AND item=? AND quote_at=?
                 AND score=? AND quantity=? AND (state=? OR (?='ready' AND state NOT IN {BLOCKED_EXIT_STATES}))
@@ -306,8 +311,12 @@ def notify_exit(row, now, *, api=None, push=True):
                 "UPDATE market_exit_alerts SET state='sending',push_attempt_at=? WHERE id=?", (int(now), alert_id),
             )
     if send:
+        with closing(_db()) as connection, connection:
+            if exit_tracking_paused(connection, row['item']):
+                connection.execute("UPDATE market_exit_alerts SET state='app',push_attempt_at=NULL WHERE id=?", (alert_id,))
+                return True
         title = f'CS2 持仓出手提醒 {row["sell"]:.1f} 分'
-        source = '已登记买入，重点跟踪。' if position['registered_quantity'] else '来自已核对的 Steam 库存。'
+        source = '重点跟踪持仓。' if recent or position['registered_quantity'] else '来自已核对的 Steam 库存。'
         recorded_at = recorded['created_at'] if recorded else int(now)
         message = (f'{label} · {row["item"]}\n\n记录时间 {signal_time(recorded_at)}（北京时间）。'
                    f'平台 {row["platform"]}，核对持有 {quantity} 件。'
@@ -390,7 +399,8 @@ def deliver_next(now=None, *, api=None, recheck):
             return
     details = checked if isinstance(checked, dict) else alert
     score = live.get('current_score') if details is alert else details['score']
-    title = f'CS2 买入提醒 {(details["score"] if score is None else score):.1f} 分'
+    action = '低位试单' if isinstance(checked, dict) and checked.get('buy_stage') == LOW_ENTRY_STAGE else '买入'
+    title = f'CS2 {action}提醒 {(details["score"] if score is None else score):.1f} 分'
     message = (f'{alert["label"]}\n\n{alert["item"]}\n\n'
                f'记录时间 {signal_time(alert["created_at"])}（北京时间）。'
                f'若现在到账，预计最早 {beijing_time(checked_at + TRADE_PROTECTION_SECONDS)}（北京时间）可以转手。'

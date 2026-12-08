@@ -148,6 +148,8 @@ def holdings(now=None):
                    SUM(CASE WHEN unit_cost_cents IS NOT NULL THEN remaining ELSE 0 END) AS quantity_costed,
                    SUM(remaining*unit_cost_cents) AS known_cost_cents,
                    GROUP_CONCAT(DISTINCT platform) AS platforms, MAX(purchased_at) AS last_purchase_at,
+                   SUM(CASE WHEN purchased_at BETWEEN :recent AND :now THEN remaining ELSE 0 END) AS recent_purchased,
+                   MAX(CASE WHEN purchased_at BETWEEN :recent AND :now THEN purchased_at END) AS recent_purchase_at,
                    SUM(CASE WHEN d.unlock_at>:now THEN remaining ELSE 0 END) AS locked_quantity,
                    SUM(CASE WHEN d.unlock_at<=:now AND d.mode IN ('ready','steam') THEN remaining ELSE 0 END)
                        AS available_quantity,
@@ -156,4 +158,4 @@ def holdings(now=None):
                    MAX(d.updated_at) AS delivery_updated_at
             FROM inventory_lots l LEFT JOIN inventory_lot_delivery d ON d.lot_id=l.id WHERE remaining>0
             GROUP BY item ORDER BY label, item
-        """, {'now': now})]
+        """, {'now': now, 'recent': now - TRADE_PROTECTION_SECONDS})]

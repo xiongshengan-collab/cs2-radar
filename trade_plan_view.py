@@ -18,8 +18,11 @@ def show_trade_plan(row, position, namespace, *, judgment=None, platform=None):
     now = time.time()
     held = position['quantity'] if position else 0
     average = position_average(position)
-    plan = trade_plan(row, now, holding=held, average_cost=average) if row['signal'] != 'sell' or held else None
+    personal = position and not position.get('exit_tracking', True)
+    plan = trade_plan(row, now, holding=held, average_cost=average) if row['signal'] != 'sell' or (held and not personal) else None
     title = (plan['title'] if plan else judgment or ('市场偏弱' if row['signal'] == 'sell' else SIGNALS[row['signal']]))
+    if personal and row['signal'] == 'sell':
+        title = '自用 · 出手追踪已取消'
     delivery = delivery_status(position, platform or row.get('platform'), now) if held else None
     blocked_exit = None
     if delivery and plan and plan['steps'] and row['signal'] == 'sell':

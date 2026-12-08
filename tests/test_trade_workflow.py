@@ -141,6 +141,20 @@ class SourceTests(unittest.TestCase):
                 with self.assertRaises(InventoryError):
                     read_inventory(STEAM_ID, api=api)
 
+    def test_terminal_public_snapshot_comparison_preserves_incomplete_total(self):
+        body = {'success': 1, 'total_inventory_count': 20,
+                'assets': [{'assetid': str(i), 'classid': '1', 'amount': '1'} for i in range(1, 20)],
+                'descriptions': [{'classid': '1', 'market_hash_name': ITEM}]}
+        with httpx.Client(base_url='https://steamcommunity.com', transport=httpx.MockTransport(
+            lambda _: httpx.Response(200, json=body),
+        )) as api:
+            snapshot = read_inventory(STEAM_ID, api=api, include_assets=True)
+            self.assertFalse(snapshot['complete'])
+            self.assertTrue(snapshot['assets_comparable'])
+            self.assertEqual(snapshot['counts'][ITEM], 19)
+            body['assets'].pop()
+            self.assertFalse(read_inventory(STEAM_ID, api=api, include_assets=True)['assets_comparable'])
+
     def test_public_inventory_distinguishes_transfer_listing_and_absolute_unlock(self):
         unlock_at = NOW + 86400
         absolute = datetime.fromtimestamp(unlock_at, timezone.utc).strftime('%b %d, %Y (%H:%M:%S) GMT')

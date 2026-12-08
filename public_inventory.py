@@ -126,21 +126,22 @@ def _delivery_details(description, now):
     return details
 
 
-def read_inventory(reference, *, api=None):
+def read_inventory(reference, *, api=None, include_assets=False):
     kind, name = _profile(reference)
     if api is None:
         with httpx.Client(base_url=STEAM, timeout=httpx.Timeout(12, connect=5), follow_redirects=False) as client:
-            return _read_inventory(client, kind, name)
-    return _read_inventory(api, kind, name)
+            return _read_inventory(client, kind, name, include_assets)
+    return _read_inventory(api, kind, name, include_assets)
 
 
-def _read_inventory(api, kind, name):
+def _read_inventory(api, kind, name, include_assets):
     steam_id = _resolve(api, kind, name)
     counts, labels, assets_seen, cursors = Counter(), {}, set(), set()
     delivery = defaultdict(dict)
+    holdings_by_asset = {}
     now = time.time()
     cursor = ''
-    unreadable = 0
+    unreadable = unidentified = 0
     warning = ''
     for page in range(MAX_PAGES):
         if page:
@@ -158,12 +159,14 @@ def _read_inventory(api, kind, name):
         for asset in assets:
             if not isinstance(asset, dict):
                 unreadable += 1
+                unidentified += 1
                 continue
             asset_id = str(asset.get('assetid', ''))
             if asset_id in assets_seen:
                 continue
-            if not asset_id:
+            if not re.fullmatch(r'[0-9]{1,20}', asset_id):
                 unreadable += 1
+                unidentified += 1
                 continue
             assets_seen.add(asset_id)
             described = labels.get(_descriptor(asset))
@@ -172,6 +175,8 @@ def _read_inventory(api, kind, name):
                 label, details = described
                 quantity = int(amount)
                 counts[label] += quantity
+                if include_assets:
+                    holdings_by_asset[asset_id] = (label, quantity, details.get('trade_unlock_at'))
                 for name, value in details.items():
                     status = delivery[label]
                     if name.endswith('_at'):
@@ -180,6 +185,8 @@ def _read_inventory(api, kind, name):
                         status[name] = status.get(name, 0) + quantity
             else:
                 unreadable += 1
+                if include_assets:
+                    holdings_by_asset[asset_id] = (None, 0, None)
         if not following:
             cursor = ''
             break
@@ -188,10 +195,16 @@ def _read_inventory(api, kind, name):
             break
         cursors.add(following)
         cursor = following
-    complete = not cursor and not warning and not unreadable and (
+    pages_read = not cursor and not warning and not unidentified
+    inventory_complete = pages_read and not unreadable and (
         type(total) is not int or len(assets_seen) >= total
     )
-    return {
+    result = {
         'steam_id': steam_id, 'counts': dict(counts.most_common()), 'total': len(assets_seen),
-        'complete': complete, 'warning': warning, 'read_at': int(time.time()), 'delivery': dict(delivery),
+        'complete': inventory_complete, 'warning': warning, 'read_at': int(time.time()), 'delivery': dict(delivery),
     }
+    if include_assets:
+        # The total reported by Steam can include assets absent from the public pages.
+        comparable = pages_read and type(total) is int and 0 <= 95 * total <= 100 * len(assets_seen) <= 100 * total
+        result.update(assets=holdings_by_asset, assets_comparable=comparable)
+    return result

@@ -9,6 +9,7 @@ from inventory import holdings
 from names_zh import is_stattrak, zh
 from public_inventory import DELIVERY_FIELDS, InventoryError, _profile, read_inventory
 from radar_core import db
+from trade_availability import TRADE_PROTECTION_SECONDS, beijing_time
 
 SYNC_INTERVAL = 300
 SYNC_RETRY_INTERVAL = 900
@@ -32,6 +33,12 @@ CREATE TABLE IF NOT EXISTS steam_watch_checks (
     platform TEXT NOT NULL, item TEXT NOT NULL, checked_at REAL NOT NULL,
     PRIMARY KEY(platform,item)
 );
+CREATE TABLE IF NOT EXISTS steam_owned_assets (
+    asset_id TEXT PRIMARY KEY, item TEXT, quantity INTEGER NOT NULL, observed_at INTEGER NOT NULL,
+    recent_at INTEGER, source TEXT
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS steam_asset_coverage (id INTEGER PRIMARY KEY CHECK(id=1), read_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS inventory_exit_pauses (item TEXT PRIMARY KEY) WITHOUT ROWID;
 """
 
 
@@ -69,6 +76,8 @@ def configure_profile(reference, *, replace=True):
         elif replace and current['profile'] != canonical:
             connection.execute('DELETE FROM steam_owned')
             connection.execute('DELETE FROM steam_owned_delivery')
+            connection.execute('DELETE FROM steam_owned_assets')
+            connection.execute('DELETE FROM steam_asset_coverage')
             connection.execute('DELETE FROM steam_watch_checks')
             connection.execute(
                 '''UPDATE steam_watch SET profile=?,attempted_at=0,read_at=NULL,complete=NULL,note='',available=0
@@ -76,7 +85,21 @@ def configure_profile(reference, *, replace=True):
             )
 
 
-def steam_snapshot():
+def exit_tracking_paused(connection, item):
+    return connection.execute('SELECT 1 FROM inventory_exit_pauses WHERE item=?', (item,)).fetchone() is not None
+
+
+def set_exit_tracking(item, active):
+    with closing(_connect()) as connection, connection:
+        if active:
+            connection.execute('DELETE FROM inventory_exit_pauses WHERE item=?', (item,))
+            connection.execute('UPDATE steam_watch_checks SET checked_at=0 WHERE item=?', (item,))
+        else:
+            connection.execute('INSERT OR IGNORE INTO inventory_exit_pauses VALUES (?)', (item,))
+
+
+def steam_snapshot(now=None):
+    now = int(time.time() if now is None else now)
     with closing(_connect()) as connection, connection:
         connection.execute('BEGIN')
         source = connection.execute('SELECT * FROM steam_watch WHERE id=1').fetchone()
@@ -85,7 +108,39 @@ def steam_snapshot():
         snapshot = dict(source)
         snapshot['counts'] = dict(connection.execute('SELECT item,quantity FROM steam_owned ORDER BY quantity DESC, item'))
         snapshot['delivery'] = {row['item']: dict(row) for row in connection.execute('SELECT * FROM steam_owned_delivery')}
+        snapshot['recent'] = {row['item']: dict(row) for row in connection.execute(
+            '''SELECT item,SUM(quantity) AS quantity,MAX(recent_at) AS recent_at,
+                      SUM(CASE WHEN source='unlock' THEN quantity ELSE 0 END) AS estimated
+               FROM steam_owned_assets WHERE observed_at=? AND recent_at BETWEEN ? AND ? AND item IS NOT NULL
+               GROUP BY item''', (source['read_at'], now - TRADE_PROTECTION_SECONDS, now),
+        )}
         return snapshot
+
+
+def _store_steam_assets(connection, result):
+    assets = result.get('assets')
+    if assets is None:
+        return set()
+    at = result['read_at']
+    coverage = connection.execute('SELECT read_at FROM steam_asset_coverage WHERE id=1').fetchone()
+    can_detect = bool(coverage and 0 < at - coverage['read_at'] <= TRADE_PROTECTION_SECONDS)
+    prior = {row['asset_id']: row for row in connection.execute('SELECT * FROM steam_owned_assets')}
+    rows, changes = [], set()
+    for asset, (item, quantity, unlock_at) in assets.items():
+        saved = prior.get(asset)
+        stamp, source = (saved['recent_at'], saved['source']) if saved else (None, None)
+        if item and unlock_at is not None and 0 < unlock_at - at <= TRADE_PROTECTION_SECONDS:
+            stamp, source = unlock_at - TRADE_PROTECTION_SECONDS, 'unlock'
+        elif item and not saved and can_detect:
+            stamp, source = at, 'seen'
+        if item and stamp is not None and (saved is None or (stamp, source) != (saved['recent_at'], saved['source'])):
+            changes.add(item)
+        rows.append((asset, item, quantity, at, stamp, source))
+    connection.executemany('INSERT OR REPLACE INTO steam_owned_assets VALUES (?,?,?,?,?,?)', rows)
+    if result['assets_comparable']:
+        connection.execute('DELETE FROM steam_owned_assets WHERE observed_at<>?', (at,))
+        connection.execute('INSERT OR REPLACE INTO steam_asset_coverage VALUES (1,?)', (at,))
+    return changes
 
 
 def sync_steam(*, force=False, now=None):
@@ -117,7 +172,7 @@ def sync_steam(*, force=False, now=None):
         connection.execute('UPDATE steam_watch SET attempted_at=? WHERE id=1', (current_time,))
 
     try:
-        result = read_inventory(reference)
+        result = read_inventory(reference, include_assets=True)
     except InventoryError as exc:
         with closing(_connect()) as connection, connection:
             connection.execute(
@@ -139,10 +194,10 @@ def sync_steam(*, force=False, now=None):
         previous = {row['item']: row for row in connection.execute(
             'SELECT item,trade_ready,market_ready FROM steam_owned_delivery',
         )}
-        gains = [(item,) for item, status in delivery.items() if any(
+        gains = {item for item, status in delivery.items() if any(
             status.get(field, 0) > (previous[item][field] if item in previous else 0)
             for field in ('trade_ready', 'market_ready')
-        )]
+        )}
         connection.execute('DELETE FROM steam_owned')
         connection.executemany('INSERT INTO steam_owned VALUES (?,?)', result['counts'].items())
         connection.execute('DELETE FROM steam_owned_delivery')
@@ -151,7 +206,8 @@ def sync_steam(*, force=False, now=None):
             ((item, *(status.get(field, None if field.endswith('_at') else 0) for field in DELIVERY_FIELDS))
              for item, status in delivery.items()),
         )
-        connection.executemany('UPDATE steam_watch_checks SET checked_at=0 WHERE item=?', gains)
+        gains.update(_store_steam_assets(connection, result))
+        connection.executemany('UPDATE steam_watch_checks SET checked_at=0 WHERE item=?', ((item,) for item in gains))
     return True
 
 
@@ -159,7 +215,7 @@ def steam_inventory_is_current(snapshot, now):
     return bool(snapshot and snapshot['available'] and snapshot['read_at'] and 0 <= now - snapshot['read_at'] <= MAX_AGE)
 
 
-def merge_positions(records, snapshot, now):
+def merge_positions(records, snapshot, now, *, paused=()):
     positions = {
         row['item']: dict(row, registered_quantity=row['quantity'], steam_quantity=0)
         for row in records if not is_stattrak(row['item'])
@@ -175,11 +231,33 @@ def merge_positions(records, snapshot, now):
             position['steam_quantity'] = quantity
             position['steam_delivery'] = snapshot.get('delivery', {}).get(item, {})
             position['quantity'] = max(position['quantity'], quantity)
+            position['steam_recent'] = snapshot.get('recent', {}).get(item)
+    for item, position in positions.items():
+        position['exit_tracking'] = item not in paused
     return positions
 
 
-def monitored_positions(now):
-    return merge_positions(holdings(now), steam_snapshot(), now)
+def monitored_positions(now, *, records=None, snapshot=None):
+    with closing(_connect()) as connection:
+        paused = {row['item'] for row in connection.execute('SELECT item FROM inventory_exit_pauses')}
+    return merge_positions(holdings(now) if records is None else records,
+                           steam_snapshot(now) if snapshot is None else snapshot, now, paused=paused)
+
+
+def recent_position_at(position):
+    return max(position.get('recent_purchase_at') or 0, (position.get('steam_recent') or {}).get('recent_at', 0))
+
+
+def recent_position_text(position):
+    parts = []
+    if count := position.get('recent_purchased'):
+        parts.append(f'近期登记买入 {count} 件 · {beijing_time(position["recent_purchase_at"])}')
+    if steam := position.get('steam_recent'):
+        source = '按解锁时间估算' if steam['estimated'] == steam['quantity'] else (
+            '首次核对或解锁估算' if steam['estimated'] else '首次看到时间'
+        )
+        parts.append(f'Steam 近期入库线索 {steam["quantity"]} 件 · {beijing_time(steam["recent_at"])}（{source}）')
+    return ' / '.join(parts)
 
 
 def next_position(platform, now):
@@ -194,17 +272,20 @@ def next_position(platform, now):
         purchases, steam_only = [], []
         last_purchase_check = last_steam_check = 0
         for item, position in positions.items():
+            if not position['exit_tracking']:
+                continue
             checked = previous.get(item, 0)
-            if position['registered_quantity']:
+            recent = recent_position_at(position)
+            if position['registered_quantity'] or recent:
                 last_purchase_check = max(last_purchase_check, checked)
-                changed_at = max(position['last_purchase_at'], position.get('last_unlock_at') or 0,
+                changed_at = max(recent, position['last_purchase_at'] or 0, position.get('last_unlock_at') or 0,
                                  position.get('delivery_updated_at') or 0)
                 if not checked or checked < changed_at or now - checked >= PURCHASE_INTERVAL:
-                    purchases.append((checked if checked >= changed_at else 0, item))
+                    purchases.append((checked if checked >= changed_at else 0, -recent, item))
             else:
                 last_steam_check = max(last_steam_check, checked)
                 if not checked or now - checked >= ITEM_INTERVAL:
-                    steam_only.append((checked, item))
+                    steam_only.append((checked, 0, item))
         # Give the Steam-only queue a regular turn even while registered buys are overdue.
         steam_due = steam_only and (not purchases or (
             last_purchase_check and now - last_steam_check >= STEAM_ONLY_SLOT
@@ -212,7 +293,7 @@ def next_position(platform, now):
         queue = steam_only if steam_due else purchases
         if not queue:
             return None
-        _, item = min(queue)
+        _, _, item = min(queue)
         connection.execute(
             '''INSERT INTO steam_watch_checks VALUES (?,?,?)
                ON CONFLICT(platform,item) DO UPDATE SET checked_at=excluded.checked_at''',

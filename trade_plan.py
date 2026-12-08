@@ -1,5 +1,6 @@
 from decimal import Decimal, ROUND_DOWN, ROUND_UP
 
+from market_entry import LOW_ENTRY_STAGE, TRIAL_STAGES, entry_heat, entry_sales
 from market_population import POPULATION_MAX, POPULATION_MIN, POPULATION_TTL
 from market_signals import (
     ACTION_QUOTE_AGE, BUY_STRONG, MIN_STOCK, TIMEFRAMES, early_entry_limit, early_week_evidence, meets_action_score,
@@ -37,12 +38,19 @@ def trade_plan(row, now, *, budget=None, holding=0, sellable=0, average_cost=Non
     if quote_at is None or not -300 <= now - quote_at <= ACTION_QUOTE_AGE:
         return _blocked('先刷新同一平台的报价。买卖计划采用最近 30 分钟的数据。')
     stage = row.get('buy_stage')
-    early = side == 'buy' and stage == 'early'
+    early = side == 'buy' and stage in TRIAL_STAGES
+    low = side == 'buy' and stage == LOW_ENTRY_STAGE
     if not meets_action_score(side, row['coverage'], row['buy'], row['sell'], row.get('buy_raw'), stage):
         return _blocked('方向得分、覆盖或领先分差未满足当前门槛。')
 
     technical, long = row.get('technical') or {}, row.get('long')
-    if early:
+    if side == 'buy' and (heat := entry_heat(row, technical)):
+        return _blocked(f'暂缓追涨。{heat}')
+    if low:
+        entry = row.get('low_entry') or {}
+        if not entry.get('ready') or not entry_sales(row.get('volume_check'), now)[0]:
+            return _blocked('重新核对支撑、持续近价求购与近期成交后再考虑试单。')
+    elif early:
         if not early_week_evidence(technical, long):
             return _blocked('企稳试单需要日线保持偏强，周线收回 MA5 并守住近期低点。')
         if early_volume_conflict(row.get('volume_check'), now):
@@ -76,7 +84,9 @@ def trade_plan(row, now, *, budget=None, holding=0, sellable=0, average_cost=Non
                 or population is None or not POPULATION_MIN <= population <= POPULATION_MAX):
             return _blocked('先核实此外观的 SteamDT 存世量，确认仍在扫描范围内。')
         ceiling = metric.get('buy_ceiling')
-        if early:
+        if low:
+            ceiling = entry['limit']
+        elif early:
             ceiling = early_entry_limit(technical, metric)
         if (not _positive(ceiling) or ask > ceiling
                 or (metric.get('supply') or 0) < MIN_STOCK or (metric.get('net_gap') is None)
@@ -84,13 +94,15 @@ def trade_plan(row, now, *, budget=None, holding=0, sellable=0, average_cost=Non
             return _blocked('在售价、参考买入上限、在售量或扣费买卖差额未同时满足入场条件。')
         if day[-1]['c'] < support:
             return _blocked(f'最近日线已收破前 10 个交易日的支撑 {support:,.2f} 元，等重新站稳再评估。')
-        return _buy_plan(row['buy'], fee, ask, ceiling, bid, support, resistance, budget, now=now, early=early)
+        return _buy_plan(row['buy'], fee, ask, ceiling, bid, support, resistance, budget, now=now, stage=stage)
 
     quantity = max(0, min(sellable, holding))
     return _sell_plan(row['sell'], fee, bid, resistance, holding, quantity, metric['demand'], average_cost)
 
 
-def _buy_plan(score, fee, ask, ceiling, bid, support, resistance, budget, *, now, early=False):
+def _buy_plan(score, fee, ask, ceiling, bid, support, resistance, budget, *, now, stage):
+    early = stage in TRIAL_STAGES
+    low = stage == LOW_ENTRY_STAGE
     strong = not early and score >= BUY_STRONG
     cap = _cents(min(_decimal(ask), _decimal(ceiling)), ROUND_DOWN)
     if cap <= 0:
@@ -112,6 +124,8 @@ def _buy_plan(score, fee, ask, ceiling, bid, support, resistance, budget, *, now
     title = '强信号 · 两段波段' if strong else '达标信号 · 小仓试单'
     if early:
         title = '企稳试单 · 最多 1 件'
+    if low:
+        title = '低位试单 · 最多 1 件'
     if budget is None:
         first = f'此款可用预算至少 ¥{minimum_cash:,.2f} 时，首笔可按 {initial_share}% 上限试 1 件。'
         summary = f'预算至少 ¥{minimum_cash:,.2f} 可试 1 件 · 每件限价 ¥{cap:,.2f}'
@@ -127,6 +141,9 @@ def _buy_plan(score, fee, ask, ceiling, bid, support, resistance, budget, *, now
     if early:
         second = '等周线也达到偏强、日线仍偏强和盘口重新核验后，再重新评估仓位。'
     cancellation = '周线跌破企稳条件' if early else '周线失去偏强结构'
+    if low:
+        second = '首笔只试 1 件。等下一根日线收盘，重新核对支撑、近价求购和成交后再评估。'
+        cancellation = '近价求购明显撤回、在售重新增加或周线再创新低'
     unlock_at = now + TRADE_PROTECTION_SECONDS
     protection = (f'按至少 {TRADE_PROTECTION_DAYS} 天锁仓安排资金。如果现在到账，预计最早 '
                   f'{beijing_time(unlock_at)}（北京时间）可以转手，以 Steam 库存实际显示为准。'

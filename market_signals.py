@@ -3,6 +3,7 @@ from statistics import median
 import pandas as pd
 
 from candle_patterns import additional_patterns
+from market_entry import LOW_ENTRY_STAGE, TRIAL_STAGES, book_support, entry_heat, low_entry
 from market_rotation import MAX_LAGGARD_DAY, MAX_LAGGARD_WEEK, MAX_ROTATION_POINTS, REPORT_MAX_AGE
 from market_volume import buy_volume_points, early_volume_conflict
 from radar_core import MAX_EFFECTIVE_SPREAD, flow_changes, indicators
@@ -26,7 +27,7 @@ BUY_STRONG = 75
 EARLY_BUY_MIN = 42
 EARLY_BUY_MAX = 59.9
 EARLY_WEEK_MAX = 12
-BEHAVIOR_VERSION = 4
+BEHAVIOR_VERSION = 5
 CANDLE_PATTERN_DIRECTIONS = {
     'morning_star': 1, 'evening_star': -1, 'bullish_engulfing': 1, 'bearish_engulfing': -1,
     'inside_breakout': 1, 'inside_breakdown': -1, 'double_bottom': 1, 'double_top': -1,
@@ -197,6 +198,9 @@ def assess(frame, platform, history_frame, fee):
         unavailable('同款参考价', '需要 BUFF、悠悠有品、C5 中另外两家的同款有效报价，更新时间差不超过 30 分钟。')
 
     changes = flow_changes(history_frame, current)
+    support = (book_support(history_frame, current, changes, MIN_STOCK)
+               if not flags and not liquidity and bid is not None and demand is not None
+               and net_gap is not None and net_gap <= 10 else None)
     weak_price = (
         enough_ref and ask >= ref * 1.05
         or any(changes.get(h, {}).get('price_pct') is not None and changes[h]['price_pct'] <= -threshold
@@ -236,7 +240,8 @@ def assess(frame, platform, history_frame, fee):
     for field, label in (('supply', '在售量'), ('demand', '求购量')):
         rule = label + '变化'
         pct_field = f'{field}_pct'
-        change = next((changes[h] for h in (1, 24) if changes.get(h, {}).get(pct_field) is not None), None)
+        hours = (24, 1) if field == 'demand' and support and support['sustained'] else (1, 24)
+        change = next((changes[h] for h in hours if changes.get(h, {}).get(pct_field) is not None), None)
         if change is None:
             unavailable(rule, '需要同平台的有效历史挂单量，且历史基数大于 0，才能计算变化幅度。')
             continue
@@ -283,7 +288,7 @@ def assess(frame, platform, history_frame, fee):
                       f'等待价差回到 {MAX_EFFECTIVE_SPREAD}% 以内并有可验证的求购数量。')
         else:
             reason = f'需要有效求购价和数量，且求购价距最低在售价在 {MAX_EFFECTIVE_SPREAD}% 以内。'
-    elif buy_setup or (directional and leading == 'sell'):
+    elif buy_setup or support or (directional and leading == 'sell'):
         signal, candidate = 'review', 'sell' if directional and leading == 'sell' else 'buy'
         evidence = [rule['evidence'] for rule in rules if rule['side'] == candidate]
         reason = '等待日线和周线复核。' + ' '.join(evidence[:2])
@@ -318,7 +323,7 @@ def assess(frame, platform, history_frame, fee):
         'coverage': coverage, 'quote_at': int(current.updateTime),
         'reason': reason, 'flags': flags, 'notes': liquidity + notes, 'rules': rules, 'candidate': candidate,
         'review_types': sorted(review_types),
-        'flow': flow, 'needs_review': needs_review, 'buy_setup': bool(buy_setup),
+        'flow': flow, 'needs_review': needs_review, 'buy_setup': bool(buy_setup), 'book_support': support,
         'supply_events': supply_events,
         'metrics': {
             **raw,
@@ -342,7 +347,7 @@ def meets_action_score(side, coverage, buy, sell, buy_raw=None, buy_stage=None):
     raw = buy if buy_raw is None else buy_raw
     margin = (raw - sell) * (1 if side == 'buy' else -1) if raw is not None and sell is not None else None
     minimum = BUY_SCORE_MIN if side == 'buy' else ACTION_SCORE_MIN
-    if side == 'buy' and buy_stage == 'early':
+    if side == 'buy' and buy_stage in TRIAL_STAGES:
         minimum = EARLY_BUY_MIN
     return (points is not None and opposing is not None and coverage >= ACTION_COVERAGE_MIN
             and points >= minimum and margin is not None and margin >= ACTION_MARGIN_MIN)
@@ -654,12 +659,13 @@ def market_patterns(result, technical):
     enough_shifts = supply is not None and demand is not None and all(
         abs(shifts.get(field, 0)) >= MIN_STOCK for field in ('supply', 'demand')
     )
-    if (position <= 30 and close_held and enough_shifts and supply <= -20 and demand >= 20
-            and quote_change is not None and -2 <= quote_change <= 5):
-        report('accumulation', '低位承接（疑似低吸）',
+    if (position <= 40 and close_held and enough_shifts and supply <= -15 and demand >= 20
+            and quote_change is not None and -2 <= quote_change <= 3):
+        sustained = (result.get('book_support') or {}).get('sustained')
+        report('accumulation' if sustained else 'accumulation_watch', '疑似持续低位承接' if sustained else '低位承接待确认',
                f'价格位于 26 周区间的 {position:.0f}% 位置，日线支撑 {support:,.2f} 仍守住。'
                f'约 {shifts["elapsed_hours"]:.1f} 小时内在售量 {supply:+.1f}%，近价求购量 {demand:+.1f}%，'
-               f'在售价 {quote_change:+.1f}%。', period='day', confidence='book')
+               f'在售价 {quote_change:+.1f}%。', period='day', confidence='book' if sustained else 'short_book')
     elif position <= 30 and close_held and not enough_shifts:
         hour = flow.get('1', {})
         hour_supply, hour_demand, hour_price = (hour.get(k) for k in ('supply_pct', 'demand_pct', 'price_pct'))
@@ -740,6 +746,8 @@ def behavior_note(row, side):
     support, conflict, observe = [], [], []
     block = row.get('behavior_block') or {}
     for pattern in patterns:
+        if row.get('low_entry') and pattern['kind'] in ('accumulation', 'accumulation_watch'):
+            continue
         label = TIMEFRAMES.get(pattern.get('period'), ('',))[0] + pattern['label']
         direction = BEHAVIOR_DIRECTIONS.get(pattern['kind'])
         status = pattern.get('confidence')
@@ -811,10 +819,12 @@ def with_market_score(row, check, now):
     result = dict(row, volume_check=check)
     if not _active_rotation(result, now):
         result.pop('rotation', None)
-    if (result.get('candidate') == 'buy' and result.get('technical') and result.get('rules')
-            and (check or result.get('buy_volume_points') or result.get('rotation') or result.get('buy_rotation_points'))):
+    technical = result.get('technical') or {}
+    if (result.get('candidate') == 'buy' and TIMEFRAMES.keys() <= technical.keys() and result.get('rules')
+            and (check or result.get('buy_volume_points') or result.get('rotation') or result.get('buy_rotation_points')
+                 or result.get('book_support') or (result.get('behavior_version') or 0) < BEHAVIOR_VERSION)):
         result['rules'] = [dict(rule) for rule in row['rules']]
-        confirm(result, row['technical'], now=now)
+        confirm(result, technical, now=now)
     return result
 
 
@@ -851,7 +861,18 @@ def confirm(result, technical, *, now=None):
                 evidence += f'{grade["swing_notes"][-1]}。'
         rule.update(side=side, evidence=evidence, points=points, behavior_points=behavior_points)
     candidate = result['candidate']
-    early = early_week_evidence(technical, long) if candidate == 'buy' and result.get('buy_setup') else None
+    entry = low_entry(result, technical, long, now) if candidate == 'buy' else None
+    low = bool(entry and entry['structure'])
+    heat = entry_heat(result, technical) if candidate == 'buy' else None
+    if low:
+        for rule in result['rules']:
+            if rule['side'] == 'neutral' and rule['name'] in ('日线', '周线'):
+                is_day = rule['name'] == '日线'
+                rule.update(side='buy', points=(15 if is_day else 11), evidence=(
+                    f'{rule["evidence"]}{entry["evidence"]}' if is_day else
+                    f'{rule["evidence"]}本周低点守在前三周低点附近，收盘未继续明显下移。'
+                ))
+    early = early_week_evidence(technical, long) if candidate == 'buy' and result.get('buy_setup') and not low else None
     if early:
         week_rule = next(rule for rule in result['rules'] if rule['name'] == '周线')
         points, evidence = early
@@ -867,31 +888,41 @@ def confirm(result, technical, *, now=None):
     result.update(coverage=coverage, buy=buy, buy_raw=buy, sell=sell, technical=technical, long=long,
                   patterns=patterns, behavior_version=BEHAVIOR_VERSION, buy_stage=None,
                   behavior_block=None, buy_base=buy, buy_volume_points={},
-                  buy_volume_effect=0., buy_rotation_points=0.)
+                  buy_volume_effect=0., buy_rotation_points=0., low_entry=entry, buy_heat=heat)
     if candidate is None:
         return result
     opposing = _opposing_behavior(patterns, candidate)
-    if early:
+    if heat:
+        result.update(signal='wait', reason=f'暂缓追涨。{heat}等待回到可复核的入场区间。')
+        return result
+    if low or early:
         score = _combined_buy_score(result, min(buy, EARLY_BUY_MAX), now, early=True)
-        result.update(buy=score, buy_stage='early')
+        stage = LOW_ENTRY_STAGE if low else 'early'
+        result.update(buy=score, buy_stage=stage)
         metric = result['metrics']
-        limit = early_entry_limit(technical, metric)
+        limit = entry['limit'] if low else early_entry_limit(technical, metric)
+        setup = '低位承接' if low else '周线有企稳迹象'
         if opposing:
             result.update(signal='wait', behavior_block=dict(side=candidate, label=opposing['label']),
-                          reason=f'周线有企稳迹象，同时出现{opposing["label"]}。等待价格重新确认。')
+                          reason=f'{setup}，同时出现{opposing["label"]}。等待价格重新确认。')
+        elif low and not entry['ready']:
+            result.update(signal='wait', reason=entry['reason'])
         elif limit is None or metric['ask'] > limit:
             price = (f'在售价 {metric["ask"]:,.2f} 高于试单限价 {limit:,.2f}。'
                      if limit is not None else '暂时算不出试单限价。')
-            result.update(signal='wait', reason=f'周线有企稳迹象，{price}')
+            result.update(signal='wait', reason=f'{setup}，{price}')
         elif now is not None and early_volume_conflict(result.get('volume_check'), now):
             result.update(signal='wait', reason='成交方向出现放量下跌，先观察日周线能否守住支撑。')
-        elif not meets_action_score(candidate, coverage, score, sell, buy, 'early'):
-            result.update(signal='wait', reason=f'周线有企稳迹象。买入分 {score:.1f}/{EARLY_BUY_MIN}，'
+        elif not meets_action_score(candidate, coverage, score, sell, buy, stage):
+            result.update(signal='wait', reason=f'{setup}。买入分 {score:.1f}/{EARLY_BUY_MIN}，'
                           f'覆盖 {coverage}/{ACTION_COVERAGE_MIN}，领先分 {buy - sell:.1f}/{ACTION_MARGIN_MIN}。')
         else:
-            result.update(signal='buy',
-                          reason=f'日线偏强，{early[1]} 试单限价 {limit:,.2f}。'
-                                 f'长线结构 {long["score"]:.1f} 分，限小仓试单。')
+            reason = (f'低位反复守住支撑，求购持续且有同款成交佐证。试单限价 {limit:,.2f}。' if low else
+                      f'日线偏强，{early[1]} 试单限价 {limit:,.2f}。长线结构 {long["score"]:.1f} 分，限小仓试单。')
+            result.update(signal='buy', reason=reason)
+        return result
+    if candidate == 'buy' and result.get('book_support') and not result.get('buy_setup'):
+        result.update(signal='wait', reason=(entry or {}).get('reason') or '盘口出现承接迹象，等待低位结构或折价条件。')
         return result
     score = buy
     if (candidate == 'buy' and BUY_SCORE_MIN - BUY_MAX_ADJUSTMENT <= buy < BUY_SCORE_MIN

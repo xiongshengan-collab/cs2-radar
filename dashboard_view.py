@@ -213,6 +213,7 @@ def show_alerts(platforms):
         blocked = row['state'] in ('locked', 'verify', 'refresh')
         current = bool(row.get('is_current')) if buy else bool(
             not blocked and result and result['signal'] == 'sell' and result['quote_at'] == row['quote_at']
+            and positions[item].get('exit_tracking', True)
             and exit_state(delivery_status(positions[item], platform_code, now), result['quote_at']) == 'ready'
             and result['sell'] == row['score'] and trade_plan(result, now)['steps'])
         live_score = row.get('current_score')

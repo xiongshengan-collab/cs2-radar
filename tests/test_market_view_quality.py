@@ -114,3 +114,9 @@ class MarketViewTests(unittest.TestCase):
             self.assertEqual(detail.call_args.args[3], positions[ITEM])
             reviews.assert_called_with(positions)
             self.assertNotIn('sell', {call.args[1] for call in market.call_args_list})
+            positions[ITEM]['exit_tracking'] = False
+            next(button for button in app.button if button.label == '返回榜单').click().run()
+            self.assertFalse(app.exception)
+            buttons = [button for button in app.button if button.label == '查看综合判断']
+            self.assertEqual(len(buttons), 1)
+            self.assertTrue(buttons[0].key.endswith(steam))

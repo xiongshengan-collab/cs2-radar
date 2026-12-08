@@ -104,6 +104,12 @@ def decision_evidence(row, *, compact=False):
         labels = list(dict.fromkeys(p['label'] for p in row.get('patterns', [])))
         pattern = f'盘面观察 {"、".join(labels[:3])}，买卖方向待确认。' if labels else ''
     evidence = [reason, _trend_and_volume(row, compact), pattern]
+    if entry := row.get('low_entry'):
+        book = row['book_support']
+        message = f'低位承接迹象。{entry["evidence"]}{book["evidence"]}'
+        if not compact:
+            message += book['note'] + entry['sales']
+        evidence.append(message)
     if rotation := row.get('rotation'):
         points = row.get('buy_rotation_points', 0)
         impact = f'，综合买入分 {points:+.1f} 分' if points else ''

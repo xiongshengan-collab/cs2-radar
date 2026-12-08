@@ -12,10 +12,12 @@ import pandas as pd
 
 import market_alerts as alerts
 import market_scan as scan
+from market_entry import LOW_ENTRY_STAGE
 from market_signals import (
     BUY_SCORE_MIN, EARLY_BUY_MIN, WEIGHTS, assess, behavior_note, candle_wicks, confirm, market_patterns, reclassify_risk,
     trend, with_market_score,
 )
+from market_volume import volume_check
 from radar_core import candles, quotes, save, write_snapshots
 from steam_mcp import MCPError
 from trade_plan import trade_plan
@@ -207,6 +209,61 @@ class MarketSignalTests(unittest.TestCase):
             self.assertEqual([(row['item'], row['buy_volume_points']) for row in picks], [(item, {'day': 2})])
             self.assertEqual(scan.standings(run_id, 'watch'), [])
 
+    def test_low_trial_needs_support_on_separate_days_persistent_orders_and_real_sales(self):
+        previous = pd.DataFrame([
+            {'t': NOW - hours * 3600, 'price': price, 'supply': supply, 'near_demand': demand}
+            for hours, price, supply, demand in ((24, 99.5, 40, 10), (3, 99.5, 25, 22), (1, 99.8, 22, 26))
+        ])
+        frame = quotes([quote('YOUPIN', 100, 20, 28, 98), quote('BUFF', 102, 20, 18, 100),
+                        quote('C5', 102, 18, 19, 100)], now=NOW)
+        technical = {
+            'day': {'side': 'neutral', 'evidence': '日线方向待确认。',
+                    'chart': [{'o': 100, 'l': 98, 'h': 107, 'c': 100}] * 11},
+            'week': {'side': 'neutral', 'evidence': '周线方向待确认。',
+                     'chart': [{'o': 100, 'l': 95, 'h': 110, 'c': 100}] * 4,
+                     'long': {'score': 47, 'position': 27}},
+        }
+        versions = [{'version': None, 'windows': {
+            '24h': {'volume': 12, 'median': 100}, '7d': {'volume': 48, 'median': 100},
+            '30d': {'volume': 183, 'median': 100},
+        }}]
+        check = volume_check(technical, NOW, versions, NOW)
+        result = confirm(assess(frame, 'YOUPIN', previous, .025), technical)
+        self.assertFalse(result['buy_setup'])
+        self.assertTrue(result['book_support']['sustained'])
+        self.assertEqual((result['signal'], result['buy_stage']), ('wait', LOW_ENTRY_STAGE))
+        ready = with_market_score(result, check, NOW)
+        self.assertEqual((ready['signal'], ready['buy_stage']), ('buy', LOW_ENTRY_STAGE))
+        self.assertGreaterEqual(ready['buy'], EARLY_BUY_MIN)
+        row = ready | {'fee': .025, 'population': 30_000, 'population_at': NOW}
+        self.assertEqual(trade_plan(row, NOW, budget=5000)['quantity'], 1)
+        self.assertEqual(trade_plan(row, NOW, budget=100)['quantity'], 0)
+        self.assertIn('低位试单', trade_plan(row, NOW)['title'])
+        self.assertEqual(with_market_score(ready, check | {'fetched_at': NOW - 7201}, NOW)['signal'], 'wait')
+        one_print = confirm(assess(frame, 'YOUPIN', previous.iloc[:1], .025), technical)
+        self.assertFalse(one_print['book_support']['sustained'])
+        self.assertEqual(with_market_score(one_print, check, NOW)['signal'], 'wait')
+        fading = previous.copy()
+        fading.loc[fading.t == NOW - 3600, 'near_demand'] = 41
+        faded = confirm(assess(frame, 'YOUPIN', fading, .025), technical)
+        self.assertFalse(faded['book_support']['sustained'])
+        self.assertEqual(with_market_score(faded, check, NOW)['signal'], 'wait')
+        broken = technical | {'week': technical['week'] | {'side': 'sell'}}
+        self.assertEqual(confirm(result.copy(), broken, now=NOW)['signal'], 'wait')
+
+    def test_buy_heat_reopens_watch_after_a_pullback_and_blocks_an_old_plan(self):
+        result = borderline_early_trial()
+        technical = result['technical']
+        heated = confirm(result | {'flow': {'24': {'price_pct': 5.5, 'elapsed_hours': 24.2}}}, technical)
+        self.assertEqual(heated['signal'], 'wait')
+        self.assertIn('5.5%', heated['buy_heat'])
+        low_again = confirm(heated | {'flow': {'24': {'price_pct': 1.1, 'elapsed_hours': 24.2}}}, technical)
+        self.assertIsNone(low_again['buy_heat'])
+        row = low_again | {'signal': 'buy', 'flow': heated['flow'], 'buy': 45, 'fee': .025,
+                           'population': 20_000, 'population_at': NOW}
+        self.assertFalse(trade_plan(row, NOW)['ready'])
+        self.assertIn('暂缓追涨', trade_plan(row, NOW)['summary'])
+
     def test_case_leadership_changes_the_buy_decision_and_requires_live_confirmation(self):
         now = int(time.time())
         platform = 'YOUPIN'
@@ -367,7 +424,9 @@ class MarketSignalTests(unittest.TestCase):
         day = {'side': 'neutral', 'chart': [{'o': 100, 'l': 98, 'h': 103, 'c': 101}] * 11}
         week = {'long': {'score': 53, 'position': 22}}
         _, patterns = market_patterns({'flow': history}, {'day': day, 'week': week})
-        self.assertEqual([pattern['kind'] for pattern in patterns], ['accumulation'])
+        self.assertEqual([pattern['kind'] for pattern in patterns], ['accumulation_watch'])
+        _, repeated = market_patterns({'flow': history, 'book_support': {'sustained': True}}, {'day': day, 'week': week})
+        self.assertEqual([pattern['kind'] for pattern in repeated], ['accumulation'])
         history['24'].pop('demand_pct')
         self.assertEqual(market_patterns({'flow': history}, {'day': day, 'week': week})[1], [])
         day['chart'][-1] = {'o': 100, 'l': 92, 'h': 105, 'c': 101}
