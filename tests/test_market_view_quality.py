@@ -50,7 +50,12 @@ class MarketViewTests(unittest.TestCase):
             'item': 'Example (Factory New)', 'label': '测试饰品（崭新出厂）', 'signal': 'wait',
             'quote_at': now, 'round_id': 1, 'fee': .025, 'buy_setup': True,
             'buy': 36, 'sell': 3, 'coverage': 70, 'population': 20000, 'population_at': now,
-            'wear_attempts': 1, 'rules': [], 'reason': '等待周线确认。', 'metrics': {'ask': 8, 'buy_ceiling': 8.5},
+            'wear_attempts': 1, 'reason': '等待周线确认。', 'metrics': {'ask': 8, 'buy_ceiling': 8.5},
+            'buy_volume_points': {'day': 2, 'week': -2},
+            'rules': [
+                {'name': '日线', 'weight': 25, 'side': 'buy', 'points': 12, 'evidence': '日线偏强。'},
+                {'name': '周线', 'weight': 25, 'side': 'neutral', 'points': 0, 'evidence': '周线方向待确认。'},
+            ],
         }
         app = AppTest.from_string(
             "from market_view import show_market_scan\n"
@@ -69,6 +74,8 @@ class MarketViewTests(unittest.TestCase):
             next(button for button in app.button if button.label == '查看综合判断').click().run()
             self.assertFalse(app.exception)
             self.assertTrue(any('综合判断 · 折价观察' in block.value for block in app.markdown))
+            breakdown = next(table.value for table in app.dataframe if '成交佐证调整' in table.value)
+            self.assertEqual(breakdown.set_index('规则')['成交佐证调整'].to_dict(), {'日线': 2, '周线': -2})
 
     def test_sell_board_uses_exact_owned_reviews_and_prioritizes_registered_buys(self):
         now = int(time.time())

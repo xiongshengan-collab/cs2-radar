@@ -325,6 +325,7 @@ def _raw_review(row):
             st.caption(f'按当前求购报价扣费估算，每件盈亏 {difference:+,.2f}（{difference / cost:+.1%}）。')
     if row['rules']:
         base = row.get('buy_base')
+        volume_points = row.get('buy_volume_points') or {}
         if base is not None and row.get('candidate') == 'buy':
             st.caption(f'基础买入分 {base:.1f} · 成交佐证 {row.get("buy_volume_effect", 0):+.1f} · '
                        f'板块与供给关系 {row.get("buy_rotation_points", 0):+.1f} · '
@@ -333,8 +334,8 @@ def _raw_review(row):
             '规则': rule['name'], '权重': rule['weight'],
             '买入分': rule['points'] if rule['side'] == 'buy' else 0 if rule['side'] != 'missing' else None,
             '盘面调整': rule.get('behavior_points'),
-            '成交佐证调整': adjustments.get('day') if rule['name'] == '日线'
-                            else adjustments.get('week') if rule['name'] == '周线' else None,
+            '成交佐证调整': volume_points.get('day') if rule['name'] == '日线'
+                            else volume_points.get('week') if rule['name'] == '周线' else None,
             '出手分': rule['points'] if rule['side'] == 'sell' else 0 if rule['side'] != 'missing' else None,
             '依据': rule['evidence'],
         } for rule in row['rules']], hide_index=True)
